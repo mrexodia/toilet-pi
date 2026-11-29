@@ -1072,7 +1072,7 @@ function getVisibleHistoryMessages(session, summary) {
 		? session.liveTurnStartHistoryIndex
 		: null;
 	if (startIndex == null || startIndex < 0) return history;
-	return history.slice(0, startIndex);
+	return history.filter((message, index) => index < startIndex || message.role === "user");
 }
 
 function getRenderedHistoryWindow(session, summary) {
@@ -1479,6 +1479,8 @@ function formatToolHeader(tool) {
 	const path = shortenToolPath(args.file_path ?? args.path);
 
 	switch (toolName) {
+		case "shell":
+			return args.command ? `$ ${args.command}` : "shell";
 		case "bash": {
 			const command = String(args.command || "...");
 			const timeout = args.timeout ? ` (timeout ${args.timeout}s)` : "";
@@ -1543,14 +1545,13 @@ function extractToolText(tool) {
 function formatWriteToolBody(tool, isActive = false, expanded = false) {
 	const content = typeof tool?.args?.content === "string" ? tool.args.content : "";
 	const rawText = String(tool?.text || "");
-	const errorText = tool?.isError ? rawText : "";
 	if (!content) {
 		if (isWriteSuccessMessage(rawText)) return "";
-		return errorText || (isActive ? "" : "(no output)");
+		return rawText || (isActive ? "" : "(no output)");
 	}
 	const preview = expanded ? content : previewToolText("write", content);
-	if (!errorText || isWriteSuccessMessage(errorText)) return preview;
-	return `${preview}\n\n${errorText}`;
+	if (!rawText || isWriteSuccessMessage(rawText)) return preview;
+	return `${preview}\n\n${rawText}`;
 }
 
 function isWriteSuccessMessage(text) {
@@ -1562,7 +1563,7 @@ function previewToolText(toolName, text) {
 	const maxLines = getToolPreviewLines(toolName);
 	if (lines.length <= maxLines) return text;
 
-	if (toolName === "bash") {
+	if (toolName === "bash" || toolName === "shell") {
 		const visibleLines = lines.slice(-maxLines);
 		const earlierLines = Math.max(0, lines.length - visibleLines.length);
 		return `... (${earlierLines} earlier lines)\n${visibleLines.join("\n")}`;

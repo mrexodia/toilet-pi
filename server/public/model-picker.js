@@ -28,6 +28,7 @@ export function createModelPicker({ root, send, getSession, notify, label = null
       thinking.append(option);
     }
     if (selected?.thinkingLevels.includes(configuration?.thinkingLevel)) thinking.value = configuration.thinkingLevel;
+    thinking.disabled = model.disabled || !thinking.options.length;
   }
   function renderModels() {
     model.replaceChildren();
@@ -54,11 +55,11 @@ export function createModelPicker({ root, send, getSession, notify, label = null
     const unavailable = !connected || !sessionId || !session.owner || !!pending;
     load.disabled = unavailable;
     model.disabled = unavailable || !models.length || session.busy || !!session.queuedInputs?.length;
-    thinking.disabled = model.disabled;
+    thinking.disabled = model.disabled || !thinking.options.length;
     apply.disabled = model.disabled;
     if (label) {
       const current = configuration || session.configuration;
-      label.textContent = current ? `${current.modelId} · ${current.thinkingLevel}` : (session.model || "");
+      label.textContent = current ? [current.modelId, current.thinkingLevel].filter(Boolean).join(" · ") : (session.model || "");
     }
   }
   function request(operation, selection = {}) {
@@ -78,7 +79,8 @@ export function createModelPicker({ root, send, getSession, notify, label = null
   apply.addEventListener("click", () => {
     const selected = models[Number(model.value)];
     if (!selected || apply.disabled) return;
-    request("configure", { provider: selected.provider, modelId: selected.id, thinkingLevel: thinking.value });
+    request("configure", { provider: selected.provider, modelId: selected.id,
+      ...(thinking.value ? { thinkingLevel: thinking.value } : {}) });
   });
   function receive(message) {
     if (message.type !== "session_response" || !pending || message.requestId !== pending.requestId || message.sessionGuid !== pending.sessionGuid) return;
@@ -89,7 +91,9 @@ export function createModelPicker({ root, send, getSession, notify, label = null
       getSession().configuration = configuration;
       getSession().model = configuration.modelId;
       if (message.data.models) models = message.data.models;
-      renderModels(); status.textContent = `Current: ${configuration.provider}/${configuration.modelId} (${configuration.thinkingLevel})`;
+      renderModels();
+      const level = configuration.thinkingLevel ? ` (${configuration.thinkingLevel})` : "";
+      status.textContent = `Current: ${configuration.provider}/${configuration.modelId}${level}`;
     } else {
       status.textContent = message.error?.message || "Model request failed";
       notify(status.textContent, "error");

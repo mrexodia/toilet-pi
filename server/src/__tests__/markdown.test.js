@@ -113,6 +113,25 @@ describe('assistant Markdown', () => {
 			setCollapseLiveTurnDetails(false);
 		}
 	});
+	it('renders the OpenCode shell command, output and elapsed time together', () => {
+		const output = 'added 5 packages, and changed 1 package in 8s';
+		const row = renderMessage({ role: 'toolResult', toolName: 'shell', args: { command: 'npm install' },
+			text: output, durationMs: 8700 });
+		expect(row.querySelector('.tool-header').textContent).toBe('$ npm install');
+		expect(row.querySelector('.tool-body').textContent).toBe(output);
+		expect(row.querySelector('.tool-footer').textContent).toContain('Took 8.7s');
+	});
+	it('keeps delivered steering messages visible during a collapsed live turn', () => {
+		setCollapseLiveTurnDetails(true);
+		try {
+			const session = { liveTurnStartHistoryIndex: 1, history: [
+				{ role: 'user', text: 'initial prompt' }, { role: 'toolResult', toolName: 'shell', text: 'working' },
+				{ role: 'user', text: 'from the phone' },
+			] };
+			const { fragments } = renderHistoryFragments(session, { runnerStatus: 'starting' });
+			expect(fragments.map(row => row.querySelector('.message-text').textContent)).toEqual(['initial prompt', 'from the phone']);
+		} finally { setCollapseLiveTurnDetails(false); }
+	});
 	it('invalidates cached Markdown when message text changes', () => {
 		const message = { role: 'assistant', text: '**Before**' };
 		renderMessage(message);

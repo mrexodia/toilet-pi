@@ -43,6 +43,18 @@ describe('browser model picker', () => {
       expect(f.model.options.length).toBe(0);
     } finally { f.picker.dispose(); }
   });
+  it('can apply a model with no selectable thinking level', () => {
+    const f = fixture();
+    try {
+      f.load.click();
+      f.respond({ data: { configuration: { provider: 'fake', modelId: 'plain', thinkingLevel: null },
+        models: [{ provider: 'fake', id: 'plain', thinkingLevels: [] }] } });
+      expect(f.thinking.disabled).toBe(true);
+      f.apply.click();
+      expect(f.sent.at(-1)).toMatchObject({ operation: 'configure', provider: 'fake', modelId: 'plain' });
+      expect(f.sent.at(-1)).not.toHaveProperty('thinkingLevel');
+    } finally { f.picker.dispose(); }
+  });
   it('clears selections on disconnect/timeout instead of replaying configuration', () => {
     vi.useFakeTimers();
     const f = fixture();

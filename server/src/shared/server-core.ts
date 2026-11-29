@@ -824,6 +824,18 @@ export function createServerCore(
     }
 
     control.hello(connId, hostId, message)
+    const refreshedHistory = getOwnerConnection(session) === connId ? message.history : undefined
+    if (refreshedHistory && session.queuedInputs.length) {
+      // A runner can deliver inputs while disconnected. Older mirrors also
+      // queued by native entry ID, so reconcile both IDs, never prompt text.
+      const delivered = new Set<string>()
+      for (const row of refreshedHistory) {
+        if (row.role !== 'user') continue
+        if (row.entryId) delivered.add(row.entryId)
+        if (row.remoteInputId) delivered.add(row.remoteInputId)
+      }
+      session.queuedInputs = session.queuedInputs.filter(input => !delivered.has(input.inputId))
+    }
     if (message.launchRequestId) {
       broadcastWeb({
         type: 'background_session_started',
@@ -842,7 +854,11 @@ export function createServerCore(
     }
     deliverPendingInputs(session)
     broadcastOverview()
-    notifySessionMeta(session.sessionGuid)
+    if (refreshedHistory) {
+      sendToAttached(session.sessionGuid, { type: 'session_snapshot', session: buildSessionSnapshot(session.sessionGuid) })
+    } else {
+      notifySessionMeta(session.sessionGuid)
+    }
   }
 
   function replaceConnection(

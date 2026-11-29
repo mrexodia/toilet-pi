@@ -1,7 +1,7 @@
 {
   "name": "toilet-pi",
   "version": "2.0.0",
-  "description": "Remote control pi sessions from a central web UI",
+  "description": "Remote control Pi, OMP, and OpenCode sessions from a central web UI",
   "author": "mrexodia",
   "license": "MPL-2.0",
   "homepage": "https://github.com/mrexodia/toilet-pi#readme",
@@ -19,6 +19,12 @@
     "access": "public"
   },
   "type": "module",
+  "exports": {
+    ".": "./opencode/index.ts",
+    "./tui": "./opencode/tui.ts",
+    "./gui-experimental": "./opencode/gui.cjs",
+    "./rpc": "./opencode/rpc.ts"
+  },
   "bin": {
     "toilet-pi": "./cli/toilet-pi.js"
   },
@@ -33,6 +39,8 @@
     ]
   },
   "scripts": {
+    "build:opencode-gui": "esbuild opencode/gui.js --bundle --platform=browser --format=cjs --outfile=opencode/gui.cjs",
+    "prepack": "npm run build:opencode-gui",
     "start": "npm start --prefix server",
     "dev": "npm run dev --prefix server",
     "dev:cf": "npm run dev:cf --prefix server",
@@ -62,9 +70,14 @@
   "keywords": [
     "pi",
     "pi-package",
+    "opencode",
+    "opencode-plugin",
     "omp-extension",
     "websocket",
     "remote-control",
     "daemon"
-  ]
+  ],
+  "devDependencies": {
+    "esbuild": "^0.27.7"
+  }
 }

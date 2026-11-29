@@ -172,5 +172,7 @@ describe('correlated session requests', () => {
     }
     expect(parseClientMessage({ type: 'session_response', requestId: 'r', sessionGuid: 's', success: true,
       data: { configuration, models: [{ provider: 'p', id: 'm', name: 'm', thinkingLevels: ['bogus'] }] } }).type).toBe('__invalid__')
+    expect(parseClientMessage({ type: 'session_response', requestId: 'r', sessionGuid: 's', success: true,
+      data: { configuration, models: [{ provider: 'p', id: 'm', name: 'm', thinkingLevels: [] }] } }).type).toBe('session_response')
   })
 })

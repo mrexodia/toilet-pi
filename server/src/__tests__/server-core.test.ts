@@ -103,6 +103,27 @@ async function send(core: ReturnType<typeof createServerCore>, connId: string, p
 }
 
 describe('createServerCore', () => {
+  it('reconciles delivered queue IDs and refreshes attached browsers on runner reconnect', async () => {
+    const { core, transport } = createTestServer()
+    const sessionGuid = 'session-1'
+    const hello = { type: 'hello', role: 'interactive', sessionGuid, busy: true }
+    connect(transport, core, 'interactive-1')
+    await send(core, 'interactive-1', hello)
+    connect(transport, core, 'web-1')
+    await send(core, 'web-1', { type: 'hello', role: 'web' })
+    await send(core, 'web-1', { type: 'attach', sessionGuid })
+    for (const inputId of ['sent', 'msg_toilet_pi_sent', 'still-pending']) {
+      await send(core, 'interactive-1', { type: 'session_event', sessionGuid,
+        event: { type: 'queued_input_add', queuedInput: { inputId, text: 'same text', timestamp: 1 } } })
+    }
+    transport.drain('web-1')
+    const history = [{ role: 'user', entryId: 'msg_toilet_pi_sent', remoteInputId: 'sent', text: 'same text' }]
+    connect(transport, core, 'interactive-2')
+    await send(core, 'interactive-2', { ...hello, history })
+    const snapshot = transport.drain('web-1').find(message => message.type === 'session_snapshot')
+    expect(snapshot?.session?.history).toEqual(history)
+    expect(snapshot?.session?.queuedInputs.map(input => input.inputId)).toEqual(['still-pending'])
+  })
   it('requires hello before other messages', async () => {
     const { core, transport } = createTestServer()
     connect(transport, core, 'web-1')

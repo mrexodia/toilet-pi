@@ -654,7 +654,7 @@ function isConfiguration(value: unknown): value is SessionConfiguration {
 function isModelOption(value: unknown): value is ModelOption {
   return isRecord(value) && isNonEmptyString(value.provider) && isNonEmptyString(value.id) &&
     typeof value.name === 'string' && Array.isArray(value.thinkingLevels) &&
-    value.thinkingLevels.length > 0 && value.thinkingLevels.every(isThinkingLevel)
+    value.thinkingLevels.every(isThinkingLevel)
 }
 
 function isSessionEvent(value: unknown): value is SessionEvent {

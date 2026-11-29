@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -42,14 +42,14 @@ export async function writeToiletPiConfig(
 ) {
   const normalized = normalizeConfig(config);
   await mkdir(agentDir, { recursive: true });
-  await writeFile(
-    getToiletPiConfigPath(agentDir),
-    `${JSON.stringify(normalized, null, 2)}\n`,
-    {
-      encoding: "utf8",
-      mode: 0o600,
-    },
-  );
+  const destination = getToiletPiConfigPath(agentDir);
+  const temporary = `${destination}.${randomBytes(12).toString("hex")}.tmp`;
+  try {
+    await writeFile(temporary, `${JSON.stringify(normalized, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    await rename(temporary, destination);
+  } finally {
+    await rm(temporary, { force: true });
+  }
   return normalized;
 }
 
