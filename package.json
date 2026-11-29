@@ -1,6 +1,6 @@
 {
   "name": "toilet-pi",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Remote control Pi, OMP, and OpenCode sessions from a central web UI",
   "author": "mrexodia",
   "license": "MPL-2.0",
