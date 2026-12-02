@@ -21,19 +21,23 @@ type Payload = {
 export function cacheView(payload: unknown): void {
 	if (payload === null || typeof payload !== "object") return;
 	const body = payload as Payload;
-	const first = body.messages?.find((m) => m.role === "user");
+	if (!Array.isArray(body.messages)) return;
+	const first = body.messages.find((m) => m.role === "user");
 	if (first === undefined) return;
-	const content: Block[] = typeof first.content === "string" ? [{ type: "text", text: first.content }] : first.content;
+	const content = typeof first.content === "string" ? [{ type: "text", text: first.content }] : first.content;
+	if (!Array.isArray(content)) return;
 	const at = content.findIndex((b) => b.type === "text" && b.text?.startsWith("<chat>\n"));
 	if (at < 0) return;
 	const text = content[at]!.text!;
 	const end = text.indexOf("\n</chat>\n");
 	if (end < 0) return;
 	const close = end + 1;
-	const all = [...(body.system ?? []), ...(body.tools ?? []), ...body.messages!.flatMap((m) => Array.isArray(m.content) ? m.content : [])];
+	const systemBlocks = Array.isArray(body.system) ? body.system : [];
+	const toolBlocks = Array.isArray(body.tools) ? body.tools : [];
+	const all = [...systemBlocks, ...toolBlocks, ...body.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : []))];
 	const mark = all.find((b) => b.cache_control !== undefined)?.cache_control ?? body.cache_control;
 	if (mark === undefined) return; // Respect cacheRetention: "none".
-	const toolMark = body.tools?.findLast((b) => b.cache_control !== undefined);
+	const toolMark = toolBlocks.findLast((b) => b.cache_control !== undefined);
 	for (const block of all) delete block.cache_control;
 	delete body.cache_control;
 	const split = splitView(text, close);
@@ -42,14 +46,16 @@ export function cacheView(payload: unknown): void {
 	const task = split.task;
 	first.content = [...content.slice(0, at), ...blocks, ...content.slice(at + 1)];
 	// At most four breakpoints, even for OAuth's two system blocks. Do not cache a compaction's unique task.
-	const system = body.system?.at(-1);
+	const system = systemBlocks.at(-1);
 	if (system !== undefined) system.cache_control = mark;
 	if (toolMark !== undefined) toolMark.cache_control = mark;
 	if (!task.startsWith("Compaction:")) {
-		const last = body.messages!.at(-1)!;
+		const last = body.messages.at(-1)!;
 		if (typeof last.content === "string") last.content = [{ type: "text", text: last.content }];
-		const tail = last.content.at(-1);
-		if (tail !== undefined && ["text", "image", "tool_result", "tool_addition", "tool_removal"].includes(tail.type ?? "")) tail.cache_control = mark;
+		if (Array.isArray(last.content)) {
+			const tail = last.content.at(-1);
+			if (tail !== undefined && ["text", "image", "tool_result", "tool_addition", "tool_removal"].includes(tail.type ?? "")) tail.cache_control = mark;
+		}
 	}
 }
 
@@ -164,7 +170,7 @@ export function withMemoryCache(models: Models, config: MemoryCacheOptions = {})
 					const enabled = options?.cacheRetention !== "none" && (resolved.api === "anthropic-messages" ||
 						(hasApi(resolved, "openai-responses") && resolved.compat?.supportsExplicitPromptCacheMode === true));
 					// Match pi-ai's direct OpenAI auth distinction: non-sk credentials are ChatGPT access tokens.
-					const directOpenAI = resolved.provider === "openai" && resolved.baseUrl === "https://api.openai.com/v1";
+					const directOpenAI = resolved.provider === "openai" && resolved.baseUrl.replace(/\/+$/, "") === "https://api.openai.com/v1";
 					const explicit = !directOpenAI || (options?.apiKey !== undefined
 						? options.apiKey.startsWith("sk-") : config.allowOpenAIExplicit?.(resolved) === true);
 					if (enabled) {

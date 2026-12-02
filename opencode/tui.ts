@@ -1,5 +1,6 @@
 import { ToiletPiRpc } from "./contract.ts";
 import { startTabReporter } from "./tabs.js";
+import { redactUrlTokens } from "../toilet-pi-config.js";
 
 interface ToiletPiStatus {
   configured: boolean;
@@ -74,7 +75,7 @@ export default {
           } catch (error) {
             context.ui.toast.show({
               title: "Toilet-Pi",
-              message: error instanceof Error ? error.message : "Toilet-Pi command failed",
+              message: redactUrlTokens(error instanceof Error ? error.message : "Toilet-Pi command failed"),
               variant: "error",
             });
           }
@@ -91,7 +92,7 @@ export default {
       return ids.filter(Boolean).map(sessionID => ({
         server: "tui",
         client: context.client,
-        location: context.data.session.get(sessionID)?.location ?? context.location ?? context.data.location.default(),
+        location: context.data?.session?.get?.(sessionID)?.location ?? context.location ?? context.data?.location?.default?.(),
         sessionID,
       }));
     });

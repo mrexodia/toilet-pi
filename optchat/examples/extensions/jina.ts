@@ -34,7 +34,18 @@ export default ({ defineExtension, defineTool, Type, env }) => {
 				description: "Fetch a web page as clean text, through Jina's reader. Use it to read a search result or any URL.",
 				parameters: Type.Object({ url: Type.String() }),
 				replay: "safe",
-				execute: async (args) => reply(await get(`https://r.jina.ai/${args.url}`, { "User-Agent": "jina-reader/1.0" })),
+				execute: async (args) => {
+					let parsed;
+					try {
+						parsed = new URL(args.url);
+					} catch {
+						throw new Error("Invalid URL: expected an http:// or https:// URL");
+					}
+					if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+						throw new Error(`Unsupported URL protocol ${parsed.protocol}: expected http: or https:`);
+					}
+					return reply(await get(`https://r.jina.ai/${parsed.href}`, { "User-Agent": "jina-reader/1.0" }));
+				},
 			}),
 		],
 	});

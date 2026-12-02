@@ -57,7 +57,11 @@ function viewLines(block: string, msg: number): Segment[] {
 		}
 		const id = Number(m[1]);
 		const n = Number(m[2]);
-		const level = Math.round(Math.log2(n));
+		if (!(n > 0 && Number.isSafeInteger(n) && Number.isInteger(Math.log2(n)))) {
+			out.push(seg("other", "view", `${line}\n`, msg));
+			continue;
+		}
+		const level = Math.log2(n);
 		out.push(seg("view", `${id}+${n}`, `${line}\n`, msg, { part: [level, Math.floor(id / n)] }));
 	}
 	return out;
@@ -105,9 +109,13 @@ export function segmentsOf(context: Pick<Context, "messages" | "systemPrompt" | 
 	const out: Segment[] = [];
 	if (context.systemPrompt) out.push(seg("prompt", "system prompt", context.systemPrompt, -1));
 	for (const tool of context.tools ?? []) out.push(seg("tool", tool.name, toolText(tool), -1));
-	const compaction = context.messages.some(
-		(m) => m.role === "user" && typeof m.content === "string" && m.content.startsWith("<chat>\n") && m.content.includes("\n</chat>\nCompaction:"),
-	);
+	const firstUserMsg = context.messages.find((m) => m.role === "user");
+	const firstUserText = firstUserMsg === undefined ? "" : userText(firstUserMsg).text;
+	const firstClose = firstUserText.indexOf("\n</chat>\n");
+	const compaction =
+		firstUserText.startsWith("<chat>\n") &&
+		firstClose >= 0 &&
+		firstUserText.slice(firstClose + "\n</chat>\n".length).startsWith("Compaction:");
 	let firstSeen = false;
 	context.messages.forEach((message, k) => {
 		switch (message.role) {

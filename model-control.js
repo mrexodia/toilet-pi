@@ -68,15 +68,22 @@ export function createModelController({ pi, getContext, loadThinkingLevels, hasP
       if (typeof levelsFor !== "function") throw failure("unsupported", "Runtime does not expose supported thinking levels");
       const available = await ctx.modelRegistry.getAvailable();
       checkContext(ctx, request.sessionGuid);
-      const models = available.map(model => {
-        const levels = levelsFor(model);
-        if (!Array.isArray(levels) || !levels.length || !levels.every(level => LEVELS.has(level))) {
-          throw failure("unsupported", "Runtime returned unsupported thinking-level metadata");
-        }
-        // Explicit projection: model objects can contain authentication headers.
-        return { provider: model.provider, id: model.id, name: model.name || model.id, thinkingLevels: levels };
-      });
       if (request.operation === "get_models") {
+        if (configuring) throw failure("busy", "Session is being configured");
+        const models = [];
+        for (const model of available) {
+          let rawLevels;
+          try {
+            rawLevels = levelsFor(model);
+          } catch {
+            continue;
+          }
+          if (!Array.isArray(rawLevels)) continue;
+          const levels = rawLevels.filter(level => LEVELS.has(level));
+          if (!levels.length) continue;
+          // Explicit projection: model objects can contain authentication headers.
+          models.push({ provider: model.provider, id: model.id, name: model.name || model.id, thinkingLevels: levels });
+        }
         return { ...reply, success: true, data: { configuration: configuration(), models } };
       }
       checkIdle(ctx);
@@ -89,8 +96,15 @@ export function createModelController({ pi, getContext, loadThinkingLevels, hasP
         ? available.find(model => model.provider === request.provider && model.id === request.modelId)
         : ctx.model;
       if (!target) throw failure("unavailable_model", "Model is not available in this session's runtime");
-      if (request.thinkingLevel !== undefined && !levelsFor(target).includes(request.thinkingLevel)) {
-        throw failure("unsupported_level", `Thinking level ${request.thinkingLevel} is not supported by ${target.provider}/${target.id}`);
+      if (request.thinkingLevel !== undefined) {
+        const rawTargetLevels = levelsFor(target);
+        if (!Array.isArray(rawTargetLevels) || !rawTargetLevels.length) {
+          throw failure("unsupported", "Runtime returned unsupported thinking-level metadata");
+        }
+        const targetLevels = rawTargetLevels.filter(level => LEVELS.has(level));
+        if (!targetLevels.includes(request.thinkingLevel)) {
+          throw failure("unsupported_level", `Thinking level ${request.thinkingLevel} is not supported by ${target.provider}/${target.id}`);
+        }
       }
       // Both selections are validated before the first mutation. This is a
       // serialized remote operation, NOT a transaction in the native Pi API.
@@ -102,7 +116,8 @@ export function createModelController({ pi, getContext, loadThinkingLevels, hasP
       }
       if (request.thinkingLevel !== undefined) {
         mutationStarted = true;
-        pi.setThinkingLevel(request.thinkingLevel);
+        await Promise.resolve(pi.setThinkingLevel(request.thinkingLevel));
+        checkContext(ctx, request.sessionGuid);
       }
       const effective = configuration();
       if (effective.provider !== target.provider || effective.modelId !== target.id ||

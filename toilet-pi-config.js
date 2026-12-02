@@ -9,10 +9,12 @@ const TOILET_PI_CONFIG_FILE = "toilet-pi.json";
 const TOILET_PI_SERVER_STATE_FILE = "toilet-pi-server.json";
 
 export function getAgentDir() {
-  const envDir = process.env[ENV_AGENT_DIR];
+  const envDir = String(process.env[ENV_AGENT_DIR] || "").trim();
   if (envDir) {
     if (envDir === "~") return homedir();
-    if (envDir.startsWith("~/")) return path.join(homedir(), envDir.slice(2));
+    if (envDir.startsWith("~/") || envDir.startsWith("~\\")) {
+      return path.join(homedir(), envDir.slice(2));
+    }
     return envDir;
   }
   return path.join(homedir(), CONFIG_DIR_NAME, "agent");
@@ -41,7 +43,7 @@ export async function writeToiletPiConfig(
   agentDir = getAgentDir(),
 ) {
   const normalized = normalizeConfig(config);
-  await mkdir(agentDir, { recursive: true });
+  await mkdir(agentDir, { recursive: true, mode: 0o700 });
   const destination = getToiletPiConfigPath(agentDir);
   const temporary = `${destination}.${randomBytes(12).toString("hex")}.tmp`;
   try {
@@ -69,16 +71,25 @@ export async function ensureToiletPiServerToken() {
   if (existing?.token) return existing.token;
 
   const token = randomBytes(32).toString("base64url");
-  await mkdir(getAgentDir(), { recursive: true });
-  await writeFile(
-    getToiletPiServerStatePath(),
-    `${JSON.stringify({ token }, null, 2)}\n`,
-    {
-      encoding: "utf8",
-      mode: 0o600,
-    },
-  );
-  return token;
+  await mkdir(getAgentDir(), { recursive: true, mode: 0o700 });
+  try {
+    await writeFile(
+      getToiletPiServerStatePath(),
+      `${JSON.stringify({ token }, null, 2)}\n`,
+      {
+        encoding: "utf8",
+        flag: "wx",
+        mode: 0o600,
+      },
+    );
+    return token;
+  } catch (error) {
+    if (error?.code === "EEXIST") {
+      const raced = await readToiletPiServerState();
+      if (raced?.token) return raced.token;
+    }
+    throw error;
+  }
 }
 
 export const TOILET_PI_COMMAND_USAGE =
@@ -173,7 +184,7 @@ export function buildConnectUrl(config) {
 
 export function redactUrlTokens(value) {
   return String(value).replace(
-    /([?&]token=)[^\s&#"'<>]*/gi,
+    /([?&#]token=)[^\s&#"'<>]*/gi,
     "$1[REDACTED]",
   );
 }

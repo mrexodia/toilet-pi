@@ -51,6 +51,13 @@ test("scanSessions reuses immutable cached summaries and reparses changed files"
     assert.equal(changed[0].sessionName, "Updated name");
     assert.equal(changed[0].updatedAt, 3);
 
+    const rename = Buffer.from(encodeEntries([{ type: "session_info", name: "Split 🌱", timestamp: 4 }]));
+    const split = rename.indexOf("🌱") + 1;
+    await appendFile(fixture.sessionFile, rename.subarray(0, split));
+    assert.equal((await scanSessions(fixture.sessionDir))[0].sessionName, "Updated name");
+    await appendFile(fixture.sessionFile, rename.subarray(split));
+    assert.equal((await scanSessions(fixture.sessionDir))[0].sessionName, "Split 🌱");
+
     await unlink(fixture.sessionFile);
     assert.deepEqual(await scanSessions(fixture.sessionDir), []);
   } finally {
@@ -89,5 +96,62 @@ test("readSessionSnapshot reads current history on demand", async () => {
     assert.equal(changed.updatedAt, 4);
   } finally {
     await rm(fixture.sessionDir, { recursive: true, force: true });
+  }
+});
+
+test("readSessionSnapshot reads sessionName from active branch and does not force v1 flat sessions into tree mode", async () => {
+  const sessionDir = await mkdtemp(path.join(tmpdir(), "toilet-pi-scanner-branch-"));
+  try {
+    // v3 tree session with an abandoned branch carrying a different session_info name.
+    const treeFile = path.join(sessionDir, "tree.jsonl");
+    await writeFile(
+      treeFile,
+      encodeEntries([
+        { type: "session", version: 3, id: "tree-1", cwd: "/tmp/project" },
+        { type: "message", id: "u1", parentId: null, timestamp: 1, message: { role: "user", content: "root" } },
+        { type: "session_info", id: "n1", parentId: "u1", name: "  Active Name  ", timestamp: 2 },
+        { type: "session_info", id: "abandoned", parentId: "u1", name: "Abandoned Name", timestamp: 3 },
+        { type: "message", id: "u2", parentId: "n1", timestamp: 4, message: { role: "user", content: "leaf" } },
+      ]),
+    );
+    const treeSnapshot = await readSessionSnapshot(treeFile);
+    assert.equal(treeSnapshot.sessionName, "Active Name");
+
+    // v1 flat session where only one entry happens to carry an id (no parentId, no version >= 2).
+    const flatFile = path.join(sessionDir, "flat.jsonl");
+    await writeFile(
+      flatFile,
+      encodeEntries([
+        { type: "session", id: "flat-1", cwd: "/tmp/project" },
+        { type: "message", id: "only-one-id", timestamp: 1, message: { role: "user", content: "first" } },
+        { type: "message", timestamp: 2, message: { role: "user", content: "second" } },
+      ]),
+    );
+    const flatSnapshot = await readSessionSnapshot(flatFile);
+    assert.deepEqual(flatSnapshot.history.map((m) => m.text), ["first", "second"]);
+
+    // Large growing file (> 256 KiB) updates incrementally on append.
+    const bigFile = path.join(sessionDir, "big.jsonl");
+    const padding = "a".repeat(300_000);
+    await writeFile(
+      bigFile,
+      encodeEntries([
+        { type: "session", id: "big-1", cwd: "/tmp/project", timestamp: 10 },
+        { type: "message", timestamp: 11, message: { role: "user", content: "hello big" } },
+        { type: "message", timestamp: 12, message: { role: "assistant", content: [{ type: "text", text: padding }] } },
+      ]),
+    );
+    const firstScan = await scanSessions(sessionDir);
+    const bigFirst = firstScan.find((s) => s.sessionGuid === "big-1");
+    assert.equal(bigFirst.preview, "hello big");
+    assert.equal(bigFirst.sessionName, null);
+
+    await appendFile(bigFile, encodeEntries([{ type: "session_info", name: "Renamed Big", timestamp: 99 }]));
+    const secondScan = await scanSessions(sessionDir);
+    const bigSecond = secondScan.find((s) => s.sessionGuid === "big-1");
+    assert.equal(bigSecond.sessionName, "Renamed Big");
+    assert.equal(bigSecond.updatedAt, 99);
+  } finally {
+    await rm(sessionDir, { recursive: true, force: true });
   }
 });

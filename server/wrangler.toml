@@ -23,4 +23,4 @@ new_sqlite_classes = ["ToiletPiHub"]
 
 [observability.logs]
 enabled = false
-invocation_logs = true
+invocation_logs = false

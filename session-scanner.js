@@ -1,18 +1,30 @@
 import { createReadStream } from "node:fs";
-import { access, readdir, stat } from "node:fs/promises";
+import { access, open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { buildHistoryPage, selectPersistedBranch } from "./history-page.js";
 
-const DEFAULT_MESSAGE_LIMIT = Number.parseInt(
-  process.env.TOILET_PI_MESSAGE_LIMIT || "4000",
+const parsedMessageLimit = Number.parseInt(
+  process.env.TOILET_PI_MESSAGE_LIMIT || "",
   10,
 );
-const DEFAULT_HISTORY_BYTES = Math.max(
-  1024,
-  Number.parseInt(process.env.TOILET_PI_HISTORY_BYTES || "", 10) || 4 * 1024 * 1024,
+const DEFAULT_MESSAGE_LIMIT =
+  Number.isFinite(parsedMessageLimit) && parsedMessageLimit > 0
+    ? Math.min(parsedMessageLimit, 100_000)
+    : 4000;
+const parsedHistoryBytes = Number.parseInt(
+  process.env.TOILET_PI_HISTORY_BYTES || "",
+  10,
 );
+const DEFAULT_HISTORY_BYTES =
+  Number.isFinite(parsedHistoryBytes) && parsedHistoryBytes >= 1024
+    ? parsedHistoryBytes
+    : 4 * 1024 * 1024;
+const FAST_FULL_SCAN_BYTES = 256 * 1024;
+const MAX_SUMMARY_SCAN_BYTES = 4 * 1024 * 1024;
+const HEAD_TAIL_SCAN_BYTES = 512 * 1024;
+const HEADER_PREFIX_BYTES = 128;
 
 const summaryCache = new Map();
 
@@ -45,7 +57,7 @@ export async function scanSessions(sessionDir = getDefaultSessionDir()) {
     try {
       info = await stat(file);
     } catch (error) {
-      if (error?.code === "ENOENT") {
+      if (error?.code === "ENOENT" || error?.code === "EACCES" || error?.code === "EPERM") {
         summaryCache.delete(cacheKey);
         continue;
       }
@@ -58,8 +70,22 @@ export async function scanSessions(sessionDir = getDefaultSessionDir()) {
     if (cached && hasSameFingerprint(cached.fingerprint, fingerprint)) {
       summary = cached.summary;
     } else {
-      summary = await summarizeSessionFile(file, info);
-      summaryCache.set(cacheKey, { fingerprint, summary });
+      try {
+        const result = await summarizeSessionFile(file, info, cached);
+        summary = result.summary;
+        summaryCache.set(cacheKey, {
+          fingerprint,
+          summary,
+          headerPrefix: result.headerPrefix,
+          nextOffset: result.nextOffset,
+        });
+      } catch (error) {
+        if (error?.code === "ENOENT" || error?.code === "EACCES" || error?.code === "EPERM") {
+          summaryCache.delete(cacheKey);
+          continue;
+        }
+        throw error;
+      }
     }
     if (summary) sessions.push(cloneSummary(summary));
   }
@@ -93,9 +119,17 @@ export async function readSessionSnapshot(sessionFile, options = {}) {
     const message = sanitizeMessage(e.message, e.timestamp);
     return message && { ...message, ...(e.id ? { entryId: e.id } : {}) };
   }).filter(Boolean);
+  let sessionName = null;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (entry?.type !== "session_info") continue;
+    const name = typeof entry.name === "string" ? entry.name.trim() : "";
+    sessionName = name || null;
+    break;
+  }
   return {
     sessionGuid: header.id, sessionFile: resolvedFile, cwd: header.cwd || null,
-    sessionName: [...parsed.allEntries].reverse().find(e => e.type === "session_info")?.name || null,
+    sessionName,
     model: [...entries].reverse().find(e => e.type === "model_change")?.modelId || null,
     history: limitHistoryByBytes(history, Math.max(1024, Number(options.maxHistoryBytes) || DEFAULT_HISTORY_BYTES)),
     updatedAt,
@@ -126,7 +160,10 @@ export async function readSessionBranch(file) {
   } finally { rl.close(); stream.destroy(); }
   if (!header?.id) return null;
   const after = await stat(file);
-  const branch = selectPersistedBranch(entries, header.version >= 2 || entries.some(e => e.id));
+  const isTree =
+    (typeof header.version === "number" && header.version >= 2) ||
+    entries.some(e => typeof e.id === "string" && "parentId" in e);
+  const branch = selectPersistedBranch(entries, isTree);
   return { ...branch, complete: complete && branch.complete && before.size === after.size && before.mtimeMs === after.mtimeMs,
     allEntries: entries, header, updatedAt: updatedAt || after.mtimeMs };
 }
@@ -138,7 +175,20 @@ export async function readSessionHistory(file, options = {}) {
 }
 
 async function collectJsonlFiles(dir, files) {
-  const entries = await readdir(dir, { withFileTypes: true });
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if (
+      error?.code === "ENOENT" ||
+      error?.code === "EACCES" ||
+      error?.code === "EPERM" ||
+      error?.code === "ENOTDIR"
+    ) {
+      return;
+    }
+    throw error;
+  }
   for (const entry of entries) {
     const fullPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
@@ -149,67 +199,211 @@ async function collectJsonlFiles(dir, files) {
   }
 }
 
-async function summarizeSessionFile(sessionFile, info) {
-  let header = null;
-  let sessionName = null;
-  let firstUserText = null;
-  let updatedAt = 0;
+async function readHeaderPrefix(sessionFile, length = HEADER_PREFIX_BYTES) {
+  const handle = await open(sessionFile, "r");
+  try {
+    const buffer = Buffer.allocUnsafe(length);
+    const { bytesRead } = await handle.read(buffer, 0, length, 0);
+    return buffer.subarray(0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
 
-  const stream = createReadStream(sessionFile, { encoding: "utf8" });
+async function scanFileRange(sessionFile, state, { start = 0, end, skipFirstLine = false, fastPath = false } = {}) {
+  if (end !== undefined && end < start) return;
+  const stream = createReadStream(sessionFile, {
+    start,
+    ...(end !== undefined ? { end } : {}),
+  });
+  // readline also emits an unterminated final line. Revisit that line on append,
+  // even when a write split a multibyte character or a JSON token.
+  let position = start;
+  stream.on("data", chunk => {
+    const newline = chunk.lastIndexOf(0x0a);
+    if (newline >= 0) state.nextOffset = position + newline + 1;
+    position += chunk.length;
+  });
   const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  let isFirstLine = true;
+  let lastNonEmptyLine = null;
+  let parsedLastLine = false;
+
+  const processLine = (line) => {
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return;
+
+    state.updatedAt = Math.max(
+      state.updatedAt,
+      normalizeTimestamp(entry.timestamp),
+      normalizeTimestamp(entry.message?.timestamp),
+    );
+
+    if (!state.header && entry.type === "session") {
+      state.header = entry;
+      return;
+    }
+
+    if (
+      !state.firstUserText &&
+      entry.type === "message" &&
+      entry.message?.role === "user"
+    ) {
+      state.firstUserText = extractPreview(entry.message);
+    }
+
+    if (
+      entry.type === "session_info" &&
+      typeof entry.name === "string" &&
+      entry.name.trim()
+    ) {
+      state.sessionName = entry.name.trim();
+    }
+  };
 
   try {
     for await (const line of rl) {
+      if (isFirstLine) {
+        isFirstLine = false;
+        if (skipFirstLine) continue;
+      }
       if (!line.trim()) continue;
+      lastNonEmptyLine = line;
+      parsedLastLine = false;
 
-      let entry;
-      try {
-        entry = JSON.parse(line);
-      } catch {
+      if (
+        fastPath &&
+        state.header &&
+        state.firstUserText &&
+        !line.includes('"session_info"')
+      ) {
+        continue;
+      }
+      if (
+        fastPath &&
+        state.header &&
+        !state.firstUserText &&
+        !line.includes('"user"') &&
+        !line.includes('"session_info"')
+      ) {
         continue;
       }
 
-      updatedAt = Math.max(
-        updatedAt,
-        normalizeTimestamp(entry.timestamp),
-        normalizeTimestamp(entry.message?.timestamp),
-      );
-
-      if (!header && entry.type === "session") {
-        header = entry;
-        continue;
-      }
-
-      if (
-        !firstUserText &&
-        entry.type === "message" &&
-        entry.message?.role === "user"
-      ) {
-        firstUserText = extractPreview(entry.message);
-      }
-
-      if (
-        entry.type === "session_info" &&
-        typeof entry.name === "string" &&
-        entry.name.trim()
-      ) {
-        sessionName = entry.name.trim();
-      }
+      processLine(line);
+      parsedLastLine = true;
+    }
+    if (fastPath && lastNonEmptyLine && !parsedLastLine) {
+      processLine(lastNonEmptyLine);
     }
   } finally {
     rl.close();
     stream.destroy();
   }
+}
 
-  if (!header?.id) return null;
+async function summarizeSessionFile(sessionFile, info, cached = null) {
+  if (!info.size) return { summary: null, headerPrefix: null };
+
+  const headerPrefix = await readHeaderPrefix(sessionFile, Math.min(HEADER_PREFIX_BYTES, info.size));
+  const canIncrement = Boolean(
+    cached?.summary &&
+    cached.headerPrefix &&
+    cached.fingerprint.dev === info.dev &&
+    cached.fingerprint.ino === info.ino &&
+    info.size > cached.fingerprint.size &&
+    headerPrefix.length >= cached.headerPrefix.length &&
+    headerPrefix.subarray(0, cached.headerPrefix.length).equals(cached.headerPrefix),
+  );
+
+  if (canIncrement) {
+    const state = {
+      nextOffset: cached.nextOffset,
+      header: { id: cached.summary.sessionGuid, cwd: cached.summary.cwd },
+      sessionName: cached.summary.sessionName,
+      firstUserText: cached.summary.preview,
+      updatedAt: cached.summary.updatedAt || 0,
+    };
+    const delta = info.size - cached.nextOffset;
+    if (delta <= MAX_SUMMARY_SCAN_BYTES) {
+      await scanFileRange(sessionFile, state, {
+        start: cached.nextOffset,
+        end: info.size - 1,
+        fastPath: delta > FAST_FULL_SCAN_BYTES,
+      });
+    } else {
+      await scanFileRange(sessionFile, state, {
+        start: Math.max(0, info.size - HEAD_TAIL_SCAN_BYTES),
+        end: info.size - 1,
+        skipFirstLine: true,
+        fastPath: true,
+      });
+    }
+    return {
+      headerPrefix,
+      nextOffset: state.nextOffset,
+      summary: {
+        sessionGuid: state.header.id,
+        sessionFile,
+        cwd: state.header.cwd || null,
+        sessionName: state.sessionName,
+        preview: state.firstUserText,
+        updatedAt: state.updatedAt || info.mtimeMs,
+      },
+    };
+  }
+
+  const state = {
+    nextOffset: 0,
+    header: null,
+    sessionName: null,
+    firstUserText: null,
+    updatedAt: 0,
+  };
+
+  if (info.size <= FAST_FULL_SCAN_BYTES) {
+    await scanFileRange(sessionFile, state, {
+      start: 0,
+      end: info.size - 1,
+      fastPath: false,
+    });
+  } else if (info.size <= MAX_SUMMARY_SCAN_BYTES) {
+    await scanFileRange(sessionFile, state, {
+      start: 0,
+      end: info.size - 1,
+      fastPath: true,
+    });
+  } else {
+    await scanFileRange(sessionFile, state, {
+      start: 0,
+      end: HEAD_TAIL_SCAN_BYTES - 1,
+      fastPath: true,
+    });
+    await scanFileRange(sessionFile, state, {
+      start: Math.max(HEAD_TAIL_SCAN_BYTES, info.size - HEAD_TAIL_SCAN_BYTES),
+      end: info.size - 1,
+      skipFirstLine: true,
+      fastPath: true,
+    });
+  }
+
+  if (!state.header?.id) return { summary: null, headerPrefix };
 
   return {
-    sessionGuid: header.id,
-    sessionFile,
-    cwd: header.cwd || null,
-    sessionName,
-    preview: firstUserText,
-    updatedAt: updatedAt || info.mtimeMs,
+    headerPrefix,
+    nextOffset: state.nextOffset,
+    summary: {
+      sessionGuid: state.header.id,
+      sessionFile,
+      cwd: state.header.cwd || null,
+      sessionName: state.sessionName,
+      preview: state.firstUserText,
+      updatedAt: state.updatedAt || info.mtimeMs,
+    },
   };
 }
 

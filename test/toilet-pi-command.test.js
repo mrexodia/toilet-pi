@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { WebSocket } from "ws";
 import {
+  ensureToiletPiServerToken,
+  getAgentDir,
   parseToiletPiCommand,
   redactUrlTokens,
   TOILET_PI_COMMAND_USAGE,
@@ -34,13 +39,45 @@ test("parses nested toilet-pi subcommands", () => {
   });
 });
 
-test("redacts tokens from WebSocket error URLs", () => {
+test("redacts tokens from query and fragment URLs", () => {
   assert.equal(
     redactUrlTokens(
       "WebSocket connection to 'wss://example.test/ws?token=secret%2Fvalue&role=pi' failed: Failed to connect",
     ),
     "WebSocket connection to 'wss://example.test/ws?token=[REDACTED]&role=pi' failed: Failed to connect",
   );
+  assert.equal(
+    redactUrlTokens("Admin URL: https://example.test/#token=admin-secret-123"),
+    "Admin URL: https://example.test/#token=[REDACTED]",
+  );
+  assert.equal(
+    redactUrlTokens("https://example.test/#view=1&token=admin-secret-456"),
+    "https://example.test/#view=1&token=[REDACTED]",
+  );
+});
+
+test("ensureToiletPiServerToken is atomic under concurrent creation and getAgentDir trims and expands ~\\", async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), "toilet-pi-config-test-"));
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  try {
+    process.env.PI_CODING_AGENT_DIR = `  ${tempDir}  `;
+    assert.equal(getAgentDir(), tempDir);
+
+    const tokens = await Promise.all(
+      Array.from({ length: 8 }, () => ensureToiletPiServerToken()),
+    );
+    assert.ok(tokens[0].length >= 32);
+    for (const token of tokens) {
+      assert.equal(token, tokens[0]);
+    }
+
+    process.env.PI_CODING_AGENT_DIR = " ~\\custom-agent ";
+    assert.equal(getAgentDir(), path.join(homedir(), "custom-agent"));
+  } finally {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    await rm(tempDir, { recursive: true, force: true });
+  }
 });
 
 test("redacts token-bearing WebSocket errors before logging", async () => {

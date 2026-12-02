@@ -40,10 +40,10 @@ import { resolve } from "node:path";
 import { createAuthStore, promptLogin } from "../cli/auth.js";
 import { authenticateAdmin } from "../cli/client.js";
 import { parseToiletPiInput, readToiletPiConfig, redactUrlTokens, toBrowserBaseUrl, writeToiletPiConfig } from "../toilet-pi-config.js";
-import { parseChildRuntime, readConfig, writeConfig } from "./src/config.ts";
+import { parseChildRuntime, parseThinkingLevel, readConfig, writeConfig } from "./src/config.ts";
 import { type Agent, openAgent, parseModel } from "./src/host.ts";
 import { renderPage } from "./src/page.ts";
-import { startViz } from "./src/viz/server.ts";
+import { isLoopbackHost, startViz } from "./src/viz/server.ts";
 import { StreamedMessage } from "./src/stream.ts";
 import { Runner } from "./src/runner.ts";
 import type { ChatState } from "./src/optchat/index.ts";
@@ -201,7 +201,10 @@ async function follow(agent: Agent, out: Printer, onRunEnd: () => void): Promise
 					break;
 				}
 				case "message_end":
-					if (event.entry.model?.[0]?.role === "assistant") out.close();
+					if (event.entry.model?.[0]?.role === "assistant") {
+						partial.reset();
+						out.close();
+					}
 					break;
 				case "tool_execution_start":
 					out.line(`» ${event.toolName} ${JSON.stringify(event.args).slice(0, 300)}`);
@@ -216,6 +219,7 @@ async function follow(agent: Agent, out: Printer, onRunEnd: () => void): Promise
 					out.dim(`(task ${event.kind} failed: ${event.message})`);
 					break;
 				case "run_end":
+					partial.reset();
 					out.close();
 					onRunEnd();
 					break;
@@ -229,17 +233,31 @@ async function follow(agent: Agent, out: Printer, onRunEnd: () => void): Promise
 
 async function chat(agent: Agent, once: string | undefined): Promise<void> {
 	const out = new Printer();
+	const reportError = (error: unknown) => out.line(`Error: ${error instanceof Error ? error.message : String(error)}`);
 	let prompt = async (): Promise<void> => {};
-	const stop = await follow(agent, out, () => void prompt());
+	const showPrompt = () => void prompt().catch(reportError);
+	const stop = await follow(agent, out, showPrompt);
+	let startingTurn: Promise<void> | undefined;
 	const say = async (text: string): Promise<void> => {
-		if (await agent.optchat.busy()) {
+		if (startingTurn !== undefined || (await agent.optchat.busy())) {
+			if (startingTurn !== undefined) await startingTurn;
 			await agent.optchat.steer(text);
 			out.dim("(sent to the running turn)");
 			return;
 		}
-		await agent.optchat.turn(text, {
-			onWait: (state) => out.dim(`(summarizing: ${state.ready.reduce((n, q) => n + q.length, 0) + Object.keys(state.busy).length} nodes to build)`),
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
 		});
+		startingTurn = gate;
+		try {
+			await agent.optchat.turn(text, {
+				onWait: (state) => out.dim(`(summarizing: ${state.ready.reduce((n, q) => n + q.length, 0) + Object.keys(state.busy).length} nodes to build)`),
+			});
+		} finally {
+			if (startingTurn === gate) startingTurn = undefined;
+			release();
+		}
 	};
 	if (once !== undefined) {
 		const submission = await agent.optchat.turn(once, { onWait: () => out.dim("(summarizing first)") });
@@ -265,27 +283,40 @@ async function chat(agent: Agent, once: string | undefined): Promise<void> {
 		rl.prompt();
 	};
 	await prompt();
+	const runCommand = (work: () => Promise<void>) => {
+		void work()
+			.catch(reportError)
+			.then(() => prompt().catch(reportError));
+	};
 	await new Promise<void>((resolve) => {
 		rl.on("line", (line) => {
 			const text = line.trim();
-			if (text === "" ) return rl.prompt();
+			if (text === "") return rl.prompt();
 			if (text === "exit" || text === "quit" || text === "/exit") return resolve();
-			if (text === "/status") return void prompt();
+			if (text === "/status") return showPrompt();
 			if (text === "/reload") {
-				return void agent
-					.reload()
-					.then((r) => {
-						const list = r.extensions.map((e) => `${e.name} [${e.tools.join(", ")}]`).join("; ") || "none";
-						out.line(`extensions: ${list}${r.errors.length ? `\nerrors:\n  ${r.errors.join("\n  ")}` : ""}`);
-					})
-					.then(prompt);
+				return runCommand(async () => {
+					const r = await agent.reload();
+					const list = r.extensions.map((e) => `${e.name} [${e.tools.join(", ")}]`).join("; ") || "none";
+					out.line(`extensions: ${list}${r.errors.length ? `\nerrors:\n  ${r.errors.join("\n  ")}` : ""}`);
+				});
 			}
-			if (text === "/view") return void agent.optchat.render().then((view) => out.line(view)).then(prompt);
+			if (text === "/view") {
+				return runCommand(async () => {
+					out.line(await agent.optchat.render());
+				});
+			}
 			if (text.startsWith("/zoom ")) {
 				const [id, n, at] = text.slice(6).trim().split(/\s+/).map(Number);
-				return void agent.optchat.zoom(id ?? 0, n ?? 1, at ?? 0).then((got) => out.line(got)).then(prompt);
+				return runCommand(async () => {
+					out.line(await agent.optchat.zoom(id ?? 0, n ?? 1, at ?? 0));
+				});
 			}
-			if (text.startsWith("/note ")) return void agent.optchat.note(text.slice(6)).then(prompt);
+			if (text.startsWith("/note ")) {
+				return runCommand(async () => {
+					await agent.optchat.note(text.slice(6));
+				});
+			}
 			void say(text).catch((error) => out.line(`No reply: ${error instanceof Error ? error.message : String(error)}`));
 		});
 		rl.on("close", () => resolve());
@@ -318,9 +349,15 @@ async function viz(options: Options, args: string[]): Promise<number> {
 	let open = true;
 	for (let k = 0; k < args.length; k++) {
 		const arg = args[k]!;
-		if (arg === "--port") port = Number(args[++k]);
-		else if (arg === "--host") host = args[++k] ?? host;
-		else if (arg === "--no-open") open = false;
+		if (arg === "--port") {
+			const value = args[++k];
+			if (value === undefined) throw new Error("viz: missing value for --port");
+			port = Number(value);
+		} else if (arg === "--host") {
+			const value = args[++k];
+			if (value === undefined || value.trim() === "") throw new Error("viz: missing value for --host");
+			host = value;
+		} else if (arg === "--no-open") open = false;
 		else throw new Error(`viz: unknown option ${arg} (--port N, --host ADDR, --no-open)`);
 	}
 	if (port !== undefined && (!Number.isInteger(port) || port < 0 || port > 65535)) throw new Error("viz: --port takes a port number");
@@ -335,7 +372,7 @@ async function viz(options: Options, args: string[]): Promise<number> {
 		}
 	}
 	console.log(`optchat visualizer for ${home}\n  ${started.url}\n${DIM}read-only; Ctrl+C to stop${OFF}`);
-	if (!["127.0.0.1", "::1", "localhost"].includes(host)) {
+	if (!isLoopbackHost(host)) {
 		console.log(`warning: listening on ${host}: anyone who can reach it can read the whole memory and every request`);
 	}
 	if (open) openBrowser(started.url);
@@ -350,21 +387,42 @@ async function viz(options: Options, args: string[]): Promise<number> {
 /** An interactive setup: the name, the models and their thinking levels, the hub, saved in optchat.json. */
 async function setup(options: Options): Promise<number> {
 	const home = resolve(options.home);
-	await mkdir(join(home, ".optchat"), { recursive: true });
+	await mkdir(join(home, ".optchat"), { recursive: true, mode: 0o700 });
 	const current = await readConfig(home);
 	const rl = createInterface({ input: process.stdin, output: process.stdout });
+	let rlClosed = false;
+	const closeRl = () => {
+		if (!rlClosed) {
+			rlClosed = true;
+			rl.close();
+		}
+	};
 	// Piped answers (a script, or a test) come all at once and close the input, so they are read up front.
 	const piped = process.stdin.isTTY ? undefined : (await new Promise<string>((resolve) => {
 		let data = "";
 		rl.on("line", (line) => (data += `${line}\n`));
 		rl.once("close", () => resolve(data));
 	})).split("\n");
-	const ask = (question: string, fallback?: string): Promise<string> => {
+	const ask = async (
+		question: string,
+		fallback?: string,
+		askOptions: { secret?: boolean; redact?: (value: string) => string } = {},
+	): Promise<string> => {
 		const prompt = fallback ? `${question} [${fallback}]: ` : `${question}: `;
 		if (piped !== undefined) {
 			const answer = (piped.shift() ?? "").trim();
-			console.log(`${prompt}${answer}`);
-			return Promise.resolve(answer || fallback || "");
+			const shown = askOptions.redact ? askOptions.redact(answer) : askOptions.secret && answer !== "" ? "[hidden]" : answer;
+			console.log(`${prompt}${shown}`);
+			return answer || fallback || "";
+		}
+		if (askOptions.secret && process.stdin.isTTY && process.stderr.isTTY) {
+			closeRl();
+			const answer = await promptLogin(prompt, { secret: true });
+			return answer || fallback || "";
+		}
+		if (rlClosed && process.stdin.isTTY && process.stderr.isTTY) {
+			const answer = await promptLogin(prompt, { secret: false });
+			return answer || fallback || "";
 		}
 		return new Promise((resolve) => rl.question(prompt, (answer) => resolve(answer.trim() || fallback || "")));
 	};
@@ -396,9 +454,15 @@ async function setup(options: Options): Promise<number> {
 		};
 		const piDefault = settings.getDefaultProvider() && settings.getDefaultModel() ? `${settings.getDefaultProvider()}/${settings.getDefaultModel()}` : undefined;
 		const model = await pick("Turns' model (a number, or provider/id)", current.model ?? options.model ?? piDefault);
-		const thinking = await ask(`Turns' thinking level (${levelsOf(model).join(", ")})`, current.thinking ?? options.thinking ?? settings.getDefaultThinkingLevel() ?? "medium");
+		const thinking = parseThinkingLevel(
+			await ask(`Turns' thinking level (${levelsOf(model).join(", ")})`, current.thinking ?? options.thinking ?? settings.getDefaultThinkingLevel() ?? "medium"),
+			"thinking",
+		);
 		const compactor = await pick("Compactions' model: a fast, cheap one (a number, or provider/id)", current.compactor ?? options.compactor ?? model);
-		const compactorThinking = await ask(`Compactions' thinking level (${levelsOf(compactor).join(", ")})`, current.compactorThinking ?? options.compactorThinking ?? "medium");
+		const compactorThinking = parseThinkingLevel(
+			await ask(`Compactions' thinking level (${levelsOf(compactor).join(", ")})`, current.compactorThinking ?? options.compactorThinking ?? "medium"),
+			"compactorThinking",
+		);
 		const childRuntime = parseChildRuntime(await ask("Default runtime for new child sessions (pi or omp)", options.childRuntime ?? process.env.OPTCHAT_CHILD_RUNTIME ?? current.childRuntime ?? "pi"));
 		await writeConfig(home, { ...current, name, model, thinking, compactor, compactorThinking, childRuntime });
 		console.log(`\nSaved ${join(home, "optchat.json")}`);
@@ -406,8 +470,11 @@ async function setup(options: Options): Promise<number> {
 		const hub = await readToiletPiConfig();
 		const keep = hub ? "keep the saved one" : "";
 		const url = await ask(
-			hub ? `Toilet-Pi machine connect URL (saved: ${redactUrlTokens(hub.serverUrl)})` : "Toilet-Pi machine connect URL, from the web UI's Installation page (empty: skip)",
+			hub
+				? `Toilet-Pi machine connect URL, hidden (saved: ${redactUrlTokens(hub.serverUrl)})`
+				: "Toilet-Pi machine connect URL, hidden, from the web UI's Installation page (empty: skip)",
 			keep,
+			{ secret: true, redact: redactUrlTokens },
 		);
 		if (url !== "" && url !== keep) {
 			await writeToiletPiConfig(parseToiletPiInput(url));
@@ -436,7 +503,7 @@ async function setup(options: Options): Promise<number> {
 			await writeFile(join(home, "instructions.md"), INSTRUCTIONS, "utf8");
 			console.log(`Wrote a starter ${join(home, "instructions.md")}: edit it to say who you are and how you work.`);
 		}
-		rl.close();
+		closeRl();
 		if (wantsLogin) {
 			const token = await promptLogin("Admin token (hidden): ", { secret: true });
 			const record = await authenticateAdmin({ serverUrl, token });
@@ -447,7 +514,7 @@ async function setup(options: Options): Promise<number> {
 		console.log(`\nDone. Start it with:\n  npm run optchat -- --home "${home}" serve`);
 		return 0;
 	} finally {
-		rl.close();
+		closeRl();
 	}
 }
 
@@ -455,6 +522,8 @@ async function main(): Promise<number> {
 	const { options, rest } = parseArgs(process.argv.slice(2));
 	const command = rest[0] ?? "chat";
 	if (options.childRuntime !== undefined || process.env.OPTCHAT_CHILD_RUNTIME !== undefined) parseChildRuntime(options.childRuntime ?? process.env.OPTCHAT_CHILD_RUNTIME);
+	if (options.thinking !== undefined) parseThinkingLevel(options.thinking, "--thinking");
+	if (options.compactorThinking !== undefined) parseThinkingLevel(options.compactorThinking, "--compactor-thinking");
 	if (command === "setup") return setup(options);
 	if (command === "viz") return viz(options, rest.slice(1));
 	const readonly = command === "status" || command === "view" || command === "zoom" || command === "page";
@@ -481,7 +550,7 @@ async function main(): Promise<number> {
 				break;
 			case "status": {
 				const state = await agent.optchat.state();
-				console.log(`messages: ${state.count} (${state.count - (state.ready[0]?.[0] ?? state.count)} not summarized yet)`);
+				console.log(`messages: ${state.count} (${state.ready[0]?.length ?? 0} not summarized yet)`);
 				console.log(`view: ${state.view.parts.length} lines, ${viewBytes(state)} bytes${state.view.batch ? ", merging at each message" : ""}`);
 				console.log(`compactions' view: ${state.seen.parts.length} lines`);
 				console.log(`nodes ready to build: ${state.ready.reduce((n, q) => n + q.length, 0)}, building: ${Object.keys(state.busy).length}`);
@@ -510,6 +579,7 @@ async function main(): Promise<number> {
 				break;
 			case "page": {
 				const file = rest[1] ?? join(agent.home, ".optchat", "memory.html");
+				if (rest[1] === undefined) await mkdir(join(agent.home, ".optchat"), { recursive: true, mode: 0o700 });
 				await writeFile(file, await renderPage(agent.optchat), "utf8");
 				console.log(file);
 				break;

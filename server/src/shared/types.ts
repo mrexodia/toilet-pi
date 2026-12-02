@@ -1,10 +1,8 @@
 import type { ConnectionAuth } from './auth.js'
 import type {
-  OverviewHost,
   QueuedInput,
   RunnerRole,
   SanitizedMessage,
-  ServerMessage,
   SessionConfiguration,
 } from './protocol.js'
 
@@ -31,6 +29,7 @@ export interface ServerConfig {
   publicServerUrl: string
   wsPath: string
   maxSessionHistoryBytes?: number
+  maxTotalInactiveHistoryBytes?: number
   log?: (message: string) => void
 }
 
@@ -128,23 +127,4 @@ export interface SnapshotData {
 export interface FoundCatalogSession {
   hostId: string
   session: CatalogSession
-}
-
-export interface SharedState {
-  hosts: Map<string, HostState>
-  hostCatalogs: Map<string, HostCatalog>
-  sessions: Map<string, SessionState>
-  webClients: Map<string, WebClientState>
-  clients: Map<string, ClientState>
-  pendingSessionSnapshotLoads: Map<string, unknown>
-}
-
-export interface SendHelpers {
-  send(connId: string, payload: ServerMessage): boolean
-  sendOverview(connId: string): void
-  broadcastOverview(): void
-  broadcastWeb(payload: ServerMessage): void
-  broadcastNotice(payload: Extract<ServerMessage, { type: 'notice' }>): void
-  sendToAttached(sessionGuid: string | null, payload: ServerMessage): void
-  buildOverviewHosts(): OverviewHost[]
 }

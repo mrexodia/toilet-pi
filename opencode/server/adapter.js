@@ -1,6 +1,8 @@
 import os from "node:os";
-import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
 import { watchFile, unwatchFile } from "node:fs";
+import { stat } from "node:fs/promises";
 import { createRunnerSocketFactory } from "../../runner-socket.js";
 import {
   buildConnectUrl,
@@ -11,24 +13,49 @@ import {
   writeToiletPiConfig,
 } from "../../toilet-pi-config.js";
 import {
+  MAX_TEXT_BYTES,
+  boundedEntryId,
+  boundedText,
+  capHistoryRows,
   projectToolResult,
   readHistoryPage,
   sanitizeRow,
+  sanitizeStructuredData,
   sanitizeOpenCodeHistory,
   sanitizeOpenCodeMessage,
 } from "./history.js";
 
 const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const TERMINAL_INPUT_STATES = new Set(["settled", "failed", "aborted", "unknown"]);
 const RECONNECT_MAX_MS = 30_000;
+const UPTIME_RESET_MS = 30_000;
 const PING_INTERVAL_MS = 25_000;
 const PONG_TIMEOUT_MS = 10_000;
 // Background Desktop windows can throttle timers to once a minute.
 const WINDOW_LEASE_MS = 120_000;
+const STREAM_THROTTLE_MS = 120;
+const PERMISSION_COOLDOWN_MS = 3_000;
+const MAX_CONCURRENT_LAUNCHES = 8;
+const MAX_LAUNCH_LEDGER = 256;
+const MAX_TERMINAL_INPUTS = 1024;
+const MAX_MESSAGE_ID_LENGTH = 128;
 const MESSAGE_PREFIX = "msg_toilet_pi_";
 const PERMISSION_REPLY = /^\s*(y|yes|allow|always|n|no|deny|reject)(?:\s+(\S+))?\s*[.!]?\s*$/i;
 
+function normalizeDirectory(dir) {
+  if (typeof dir !== "string" || !dir) return null;
+  const resolved = path.resolve(dir);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
 function sessionDirectory(session) {
   return session?.location?.directory || null;
+}
+
+function sameDirectory(a, b) {
+  const na = normalizeDirectory(a);
+  const nb = normalizeDirectory(b);
+  return na !== null && nb !== null && na === nb;
 }
 
 function sessionConfiguration(session) {
@@ -59,7 +86,13 @@ function eventSessionID(event) {
 }
 
 function messageID(inputId) {
-  return `${MESSAGE_PREFIX}${String(inputId).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 180)}`;
+  const raw = String(inputId);
+  const clean = raw.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const candidate = `${MESSAGE_PREFIX}${clean}`;
+  if (candidate.length <= MAX_MESSAGE_ID_LENGTH) return candidate;
+  const hash = createHash("sha256").update(raw).digest("hex").slice(0, 16);
+  const prefixLen = MAX_MESSAGE_ID_LENGTH - MESSAGE_PREFIX.length - 1 - hash.length;
+  return `${MESSAGE_PREFIX}${clean.slice(0, prefixLen)}_${hash}`;
 }
 
 function errorText(error) {
@@ -91,8 +124,14 @@ export class OpenCodeToiletPiAdapter {
     this.createSocket = options.createSocket || createRunnerSocketFactory({
       log: (text) => this.log(`WebSocket ${text}`),
     });
+    this.checkDirectory = options.checkDirectory || (async (dir) => {
+      const info = await stat(dir);
+      return info.isDirectory();
+    });
     this.bridges = new Map();
     this.windows = new Map();
+    this.activeLaunches = new Map();
+    this.launchLedger = new Map();
     this.eventController = null;
     this.eventTask = null;
     this.config = null;
@@ -162,15 +201,25 @@ export class OpenCodeToiletPiAdapter {
 
   async restoreRemoteLaunches() {
     let cursor;
+    const seenCursors = new Set();
     do {
       const page = await this.context.session.list({
         limit: 100,
         ...(cursor ? { cursor } : { directory: this.locationDirectory, archived: false }),
       });
-      for (const session of page.data || []) {
-        if (!session.parentID && session.metadata?.toiletPiLaunchRequestId) this.ensureBridge(session);
+      if (this.stopped) return;
+      for (const session of page?.data || []) {
+        if (!session.parentID &&
+            session.metadata?.toiletPiLaunchRequestId &&
+            session.time?.archived == null &&
+            sameDirectory(sessionDirectory(session), this.locationDirectory)) {
+          this.ensureBridge(session);
+        }
       }
-      cursor = page.cursor?.next || undefined;
+      const next = page?.cursor?.next || undefined;
+      if (!next || seenCursors.has(next)) break;
+      seenCursors.add(next);
+      cursor = next;
     } while (cursor);
   }
 
@@ -180,12 +229,12 @@ export class OpenCodeToiletPiAdapter {
     if (ids.size) this.windows.set(windowID, { ids, expires: Date.now() + WINDOW_LEASE_MS });
     else this.windows.delete(windowID);
     this.closeUnviewedBridges();
-    await Promise.all([...ids].map(async sessionID => {
-      if (this.bridges.has(sessionID)) return;
+    await Promise.allSettled([...ids].map(async sessionID => {
+      if (this.stopped || this.bridges.has(sessionID)) return;
       const session = await this.context.session.get({ sessionID });
       // The tab, session or plugin may have closed during the lookup.
-      if (this.isViewed(sessionID) && session?.id === sessionID &&
-          session.time?.archived == null && sessionDirectory(session) === this.locationDirectory) {
+      if (!this.stopped && this.isViewed(sessionID) && session?.id === sessionID &&
+          session.time?.archived == null && sameDirectory(sessionDirectory(session), this.locationDirectory)) {
         this.ensureBridge(session);
       }
     }));
@@ -212,10 +261,13 @@ export class OpenCodeToiletPiAdapter {
   }
 
   ensureBridge(session, launchRequestId = null) {
-    if (!session?.id) return null;
+    if (this.stopped || !session?.id) return null;
     const known = this.bridges.get(session.id);
     if (known) {
       known.updateSession(session);
+      if (typeof launchRequestId === "string" && launchRequestId && !known.launchRequestId) {
+        known.launchRequestId = launchRequestId;
+      }
       return known;
     }
     // Native child sessions can inherit their parent's metadata.
@@ -242,16 +294,19 @@ export class OpenCodeToiletPiAdapter {
   }
 
   async handleEvent(event) {
+    if (this.stopped) return;
     const sessionID = eventSessionID(event);
     if (event.type === "session.archived" || event.type === "session.deleted" ||
-        (event.type === "session.moved" && event.data.location?.directory !== this.locationDirectory)) {
+        (event.type === "session.moved" && !sameDirectory(event.data.location?.directory, this.locationDirectory))) {
       for (const { ids } of this.windows.values()) ids.delete(sessionID);
       this.removeBridge(sessionID);
       return;
     }
     if (event.type === "session.unarchived" || event.type === "session.moved") {
       const session = await this.context.session.get({ sessionID });
-      if (sessionDirectory(session) === this.locationDirectory &&
+      if (this.stopped) return;
+      if (session?.id === sessionID && session.time?.archived == null &&
+          sameDirectory(sessionDirectory(session), this.locationDirectory) &&
           (this.isViewed(sessionID) || (!session.parentID && session.metadata?.toiletPiLaunchRequestId))) {
         this.ensureBridge(session);
       }
@@ -284,14 +339,23 @@ class SessionBridge {
     this.sessionID = session.id;
     this.launchRequestId = launchRequestId;
     this.socket = null;
+    this.helloSent = false;
+    this.connectedAt = 0;
+    this.configuring = false;
     this.reconnectTimer = null;
     this.heartbeatTimer = null;
     this.pongTimer = null;
+    this.streamFlushTimer = null;
+    this.lastStreamEmitAt = 0;
     this.reconnectAttempt = 0;
     this.stopped = false;
     this.busy = isSessionBusy(session);
     this.streamText = "";
     this.streamThinking = "";
+    this.streamTextBytes = 0;
+    this.streamThinkingBytes = 0;
+    this.streamTextTruncated = false;
+    this.streamThinkingTruncated = false;
     this.streaming = false;
     this.activeTools = new Map();
     this.inputs = new Map();
@@ -299,6 +363,9 @@ class SessionBridge {
     this.pendingMessages = new Map();
     this.runningInputs = new Set();
     this.permissions = new Map();
+    this.inflightPermissionReplies = new Set();
+    this.lastPermissionClosedAt = 0;
+    this.helloResolvedPermissions = null;
   }
 
   updateSession(session) {
@@ -314,10 +381,30 @@ class SessionBridge {
     void this.connect();
   }
 
+  clearStreamTimer() {
+    if (this.streamFlushTimer) clearTimeout(this.streamFlushTimer);
+    this.streamFlushTimer = null;
+  }
+
+  resetStreamState() {
+    this.clearStreamTimer();
+    this.streaming = false;
+    this.streamText = "";
+    this.streamThinking = "";
+    this.streamTextBytes = 0;
+    this.streamThinkingBytes = 0;
+    this.streamTextTruncated = false;
+    this.streamThinkingTruncated = false;
+    this.lastStreamEmitAt = 0;
+  }
+
   stop() {
     this.stopped = true;
+    this.helloSent = false;
+    this.connectedAt = 0;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
+    this.clearStreamTimer();
     this.clearHeartbeat();
     const socket = this.socket;
     this.socket = null;
@@ -356,40 +443,55 @@ class SessionBridge {
   }
 
   emit(event) {
+    if (!this.helloSent || !this.isOpen()) return;
     this.send({ type: "session_event", sessionGuid: this.sessionID, event });
   }
 
   async connect() {
     const url = this.adapter.connectUrl();
     if (this.stopped || !url || this.socket) return;
+    this.helloSent = false;
     const socket = this.adapter.createSocket(url);
     this.socket = socket;
     socket.on("open", async () => {
-      if (this.socket !== socket) return;
-      this.reconnectAttempt = 0;
+      if (this.socket !== socket || this.stopped) return;
+      this.connectedAt = Date.now();
       this.startHeartbeat(socket);
       try {
-        await this.sendHello();
+        await this.sendHello(socket);
       } catch (error) {
         this.adapter.log(`snapshot failed for ${this.sessionID}: ${errorText(error)}`);
         socket.terminate();
       }
     });
     socket.on("message", async (data) => {
-      if (this.socket !== socket) return;
+      if (this.socket !== socket || this.stopped) return;
       let message;
       try {
         message = JSON.parse(data.toString());
       } catch {
         return;
       }
-      await this.handleServerMessage(message);
+      try {
+        await this.handleServerMessage(message);
+      } catch (error) {
+        this.adapter.log(`server message failed for ${this.sessionID}: ${errorText(error)}`);
+      }
     });
     socket.on("close", (code, reason) => {
       if (this.socket !== socket) return;
       this.socket = null;
+      this.helloSent = false;
+      if (this.connectedAt && Date.now() - this.connectedAt >= UPTIME_RESET_MS) {
+        this.reconnectAttempt = 0;
+      }
+      this.connectedAt = 0;
       this.clearHeartbeat();
-      if (this.stopped || reason.toString() === "replaced" || code === 1008) return;
+      if (this.stopped || reason.toString() === "replaced") return;
+      if (code === 1008) {
+        this.adapter.removeBridge(this.sessionID);
+        return;
+      }
       this.scheduleReconnect();
     });
     socket.on("error", (error) => {
@@ -408,6 +510,7 @@ class SessionBridge {
       this.reconnectAttempt++;
       void this.connect();
     }, delay);
+    this.reconnectTimer.unref?.();
   }
 
   startHeartbeat(socket) {
@@ -423,10 +526,12 @@ class SessionBridge {
         socket.ping();
         if (this.pongTimer) clearTimeout(this.pongTimer);
         this.pongTimer = setTimeout(() => socket.terminate(), PONG_TIMEOUT_MS);
+        this.pongTimer.unref?.();
       } catch {
         socket.terminate();
       }
     }, PING_INTERVAL_MS);
+    this.heartbeatTimer.unref?.();
   }
 
   clearHeartbeat() {
@@ -438,6 +543,7 @@ class SessionBridge {
 
   async refreshSession() {
     this.session = await this.context.session.get({ sessionID: this.sessionID });
+    this.busy = isSessionBusy(this.session);
     return this.session;
   }
 
@@ -447,13 +553,41 @@ class SessionBridge {
     );
   }
 
-  async sendHello() {
+  async sendHello(socket = this.socket) {
+    if (!socket || this.socket !== socket || this.stopped) return;
     const session = await this.refreshSession();
-    const permissions = await this.context.permission.list({ sessionID: this.sessionID });
-    this.permissions = new Map(permissions.map((request) => [request.id, request]));
+    if (this.socket !== socket || this.stopped) return;
+    const beforeList = new Set(this.permissions.keys());
+    const resolvedDuringHello = new Set();
+    this.helloResolvedPermissions = resolvedDuringHello;
+    let permissions;
+    try {
+      permissions = await this.context.permission.list({ sessionID: this.sessionID });
+    } finally {
+      if (this.helloResolvedPermissions === resolvedDuringHello) {
+        this.helloResolvedPermissions = null;
+      }
+    }
+    if (this.socket !== socket || this.stopped) return;
+    const listedIds = new Set();
+    for (const request of permissions || []) {
+      if (!request?.id) continue;
+      listedIds.add(request.id);
+      if (!resolvedDuringHello.has(request.id) && !this.permissions.has(request.id)) {
+        this.permissions.set(request.id, request);
+      }
+    }
+    for (const id of beforeList) {
+      if (!listedIds.has(id)) this.permissions.delete(id);
+    }
     const history = await this.history();
-    history.push(...permissions.map((request) => this.permissionMessage(request)));
-    this.send({
+    if (this.socket !== socket || this.stopped) return;
+    for (const request of this.permissions.values()) {
+      history.push(this.permissionMessage(request));
+    }
+    const boundedHistory = capHistoryRows(history);
+    if (this.socket !== socket || this.stopped) return;
+    const sent = this.send({
       type: "hello",
       role: "interactive",
       capabilities: [
@@ -478,9 +612,12 @@ class SessionBridge {
       busy: this.busy,
       streamingText: this.streaming ? this.streamText : null,
       streamingThinkingText: this.streaming ? this.streamThinking : null,
-      history,
+      history: boundedHistory,
       updatedAt: session.time?.updated || Date.now(),
     });
+    if (sent && this.socket === socket && !this.stopped) {
+      this.helloSent = true;
+    }
   }
 
   async handleServerMessage(message) {
@@ -490,13 +627,25 @@ class SessionBridge {
     }
     if (message.type === "abort" || message.type === "abort_and_release") {
       await this.rejectPermissions();
-      await this.context.session.interrupt({ sessionID: this.sessionID, resume: false });
+      try {
+        await this.context.session.interrupt({ sessionID: this.sessionID, resume: false });
+      } catch (error) {
+        this.adapter.log(`interrupt failed for ${this.sessionID}: ${errorText(error)}`);
+      }
       return;
     }
     if (message.type === "terminate_session") {
       await this.rejectPermissions();
-      await this.context.session.interrupt({ sessionID: this.sessionID, resume: false });
-      await this.context.session.update({ sessionID: this.sessionID, archived: true });
+      try {
+        await this.context.session.interrupt({ sessionID: this.sessionID, resume: false });
+      } catch (error) {
+        this.adapter.log(`interrupt failed for ${this.sessionID}: ${errorText(error)}`);
+      }
+      try {
+        await this.context.session.update({ sessionID: this.sessionID, archived: true });
+      } catch (error) {
+        this.adapter.log(`archive failed for ${this.sessionID}: ${errorText(error)}`);
+      }
       return;
     }
     if (message.type === "control_command") {
@@ -543,7 +692,11 @@ class SessionBridge {
       }
       if (message.operation === "terminate") {
         await this.rejectPermissions();
-        await this.context.session.interrupt({ sessionID: this.sessionID, resume: false });
+        try {
+          await this.context.session.interrupt({ sessionID: this.sessionID, resume: false });
+        } catch (error) {
+          this.adapter.log(`interrupt failed for ${this.sessionID}: ${errorText(error)}`);
+        }
         this.controlReply(message.requestId, { status: "requested" });
         try {
           await this.context.session.update({ sessionID: this.sessionID, archived: true });
@@ -563,6 +716,32 @@ class SessionBridge {
     }
   }
 
+  setInputState(inputId, state) {
+    const entry = this.inputs.get(inputId);
+    if (entry) entry.state = state;
+    this.inputStatus(inputId, state);
+    if (TERMINAL_INPUT_STATES.has(state)) {
+      this.runningInputs.delete(inputId);
+      this.pruneTerminalInputs();
+    }
+  }
+
+  pruneTerminalInputs() {
+    let terminalCount = 0;
+    for (const entry of this.inputs.values()) {
+      if (TERMINAL_INPUT_STATES.has(entry.state)) terminalCount++;
+    }
+    if (terminalCount <= MAX_TERMINAL_INPUTS) return;
+    let toRemove = terminalCount - MAX_TERMINAL_INPUTS;
+    for (const [id, entry] of this.inputs) {
+      if (toRemove <= 0) break;
+      if (!TERMINAL_INPUT_STATES.has(entry.state)) continue;
+      this.inputs.delete(id);
+      if (entry.messageID) this.inputByMessage.delete(entry.messageID);
+      toRemove--;
+    }
+  }
+
   async dispatchInput(text, inputId, mode) {
     if (!inputId || !text) {
       if (inputId) this.inputStatus(inputId, "failed");
@@ -571,14 +750,17 @@ class SessionBridge {
     if (this.inputs.has(inputId)) return;
     this.inputs.set(inputId, { state: "submitted" });
     this.inputStatus(inputId, "submitted");
-    if (await this.maybeReplyPermission(inputId, text)) return;
-    if (mode === "prompt" && this.busy) {
-      this.inputs.get(inputId).state = "failed";
-      this.inputStatus(inputId, "failed");
+    if (await this.maybeReplyPermission(inputId, text, mode)) return;
+    const hasInflight = this.runningInputs.size > 0 || this.pendingMessages.size > 0 ||
+      [...this.inputs.entries()].some(([id, entry]) =>
+        id !== inputId && (entry.state === "submitted" || entry.state === "running"));
+    if (mode === "prompt" && (this.busy || hasInflight)) {
+      this.setInputState(inputId, "failed");
       return;
     }
     const id = messageID(inputId);
-    this.inputs.get(inputId).messageID = id;
+    const entry = this.inputs.get(inputId);
+    if (entry) entry.messageID = id;
     this.inputByMessage.set(id, inputId);
     try {
       await this.context.session.prompt({
@@ -589,8 +771,7 @@ class SessionBridge {
         delivery: mode === "followUp" ? "queue" : "steer",
       });
     } catch (error) {
-      this.inputs.get(inputId).state = "failed";
-      this.inputStatus(inputId, "failed");
+      this.setInputState(inputId, "failed");
       this.emit({ type: "remote_input_failed", inputId });
       this.adapter.log(`prompt failed for ${this.sessionID}: ${errorText(error)}`);
     }
@@ -612,74 +793,102 @@ class SessionBridge {
   notice(message) {
     this.emit({
       type: "message",
-      message: {
+      message: sanitizeRow({
         timestamp: Date.now(),
         entryId: `toilet-pi-${randomUUID()}`,
         ...message,
-      },
+      }),
     });
   }
 
   permissionMessage(request) {
-    const resources = (request.resources || []).slice(0, 20);
-    const resourceText = resources.length
-      ? `\n\n${resources.map((resource) => `- ${resource}`).join("\n")}`
-      : "";
-    return {
-      entryId: `toilet-pi-permission-${request.id}`,
+    const allResources = Array.isArray(request.resources) ? request.resources : [];
+    const shown = allResources.slice(0, 20);
+    const remaining = allResources.length - shown.length;
+    const resourceLines = shown.map((resource) => {
+      const clean = String(resource ?? "").replace(/[\r\n]+/g, " ").replace(/`/g, "'");
+      return `- \`${clean}\``;
+    });
+    if (remaining > 0) {
+      resourceLines.push(`- ... and ${remaining} more`);
+    }
+    const resourceText = resourceLines.length ? `\n\n${resourceLines.join("\n")}` : "";
+    const action = String(request.action ?? "permission").replace(/[\r\n]+/g, " ");
+    const detail = request.message ? ` ${String(request.message).replace(/[\r\n]+/g, " ")}` : "";
+    return sanitizeRow({
+      entryId: boundedEntryId(`toilet-pi-permission-${request.id}`),
       role: "assistant",
       timestamp: request.time?.created || Date.now(),
       stopReason: "permission",
       text:
-        `🔐 OpenCode requests permission for ${request.action}.` +
-        `${request.message ? ` ${request.message}` : ""}${resourceText}\n\n` +
-        `Reply \`yes ${request.id}\`, \`always ${request.id}\`, or \`no ${request.id}\`` +
-        `${this.permissions.size === 1 ? " (or just yes / always / no)" : ""}.`,
-    };
+        `🔐 OpenCode requests permission for ${action}.${detail}${resourceText}\n\n` +
+        `Reply \`yes ${request.id}\`, \`always ${request.id}\`, or \`no ${request.id}\`.`,
+    });
   }
 
-  async maybeReplyPermission(inputId, text) {
+  async maybeReplyPermission(inputId, text, mode) {
     if (this.permissions.size === 0) return false;
     const match = PERMISSION_REPLY.exec(text);
     if (!match) return false;
-    const requestID = match[2] ||
-      (this.permissions.size === 1 ? this.permissions.keys().next().value : undefined);
-    if (!requestID || !this.permissions.has(requestID)) return false;
     const answer = match[1].toLowerCase();
+    const explicitID = match[2];
+    if (!explicitID) {
+      // Do not intercept conversational steer/followUp messages without explicit ID.
+      if (mode === "steer" || mode === "followUp") return false;
+      // Require explicit requestID for persistent "always" approval and during TOCTOU cooldown.
+      if (answer === "always") return false;
+      if (this.permissions.size !== 1) return false;
+      if (Date.now() - this.lastPermissionClosedAt < PERMISSION_COOLDOWN_MS) return false;
+    }
+    const requestID = explicitID || this.permissions.keys().next().value;
+    if (!requestID || !this.permissions.has(requestID)) return false;
+    if (this.inflightPermissionReplies.has(requestID)) {
+      this.setInputState(inputId, "failed");
+      this.emit({ type: "remote_input_failed", inputId });
+      return true;
+    }
     const decision = answer === "always"
       ? "always"
       : /^(y|yes|allow)$/.test(answer)
         ? "once"
         : "reject";
-    this.notice({ role: "user", text: text.trim(), remoteInputId: inputId });
+    this.inflightPermissionReplies.add(requestID);
     try {
       await this.context.permission.reply({
         sessionID: this.sessionID,
         requestID,
         decision,
       });
-      this.inputs.get(inputId).state = "running";
-      this.inputStatus(inputId, "running");
-      this.inputs.get(inputId).state = "settled";
-      this.inputStatus(inputId, "settled");
+      this.permissions.delete(requestID);
+      this.lastPermissionClosedAt = Date.now();
+      this.notice({ role: "user", text: text.trim(), remoteInputId: inputId });
+      this.setInputState(inputId, "running");
+      this.setInputState(inputId, "settled");
     } catch (error) {
-      this.inputs.get(inputId).state = "failed";
-      this.inputStatus(inputId, "failed");
+      this.setInputState(inputId, "failed");
+      this.emit({ type: "remote_input_failed", inputId });
       this.adapter.log(`permission reply failed for ${this.sessionID}: ${errorText(error)}`);
+    } finally {
+      this.inflightPermissionReplies.delete(requestID);
     }
     return true;
   }
 
   async rejectPermissions() {
     const pending = [...this.permissions.keys()];
-    await Promise.allSettled(pending.map((requestID) =>
+    const results = await Promise.allSettled(pending.map((requestID) =>
       this.context.permission.reply({
         sessionID: this.sessionID,
         requestID,
         decision: "reject",
         message: "Aborted remotely from Toilet-Pi",
       })));
-    for (const requestID of pending) this.permissions.delete(requestID);
+    for (let i = 0; i < pending.length; i++) {
+      if (results[i].status === "fulfilled") {
+        this.permissions.delete(pending[i]);
+        this.lastPermissionClosedAt = Date.now();
+      }
+    }
   }
 
   async handleSessionRequest(message) {
@@ -688,21 +897,43 @@ class SessionBridge {
       requestId: message.requestId,
       sessionGuid: this.sessionID,
     };
+    let acquiredConfigure = false;
     try {
+      if (message.operation === "configure") {
+        if (this.configuring) {
+          this.send({ ...reply, success: false, error: { code: "busy", message: "Configuration change already in progress" } });
+          return;
+        }
+        this.configuring = true;
+        acquiredConfigure = true;
+      }
       const session = await this.refreshSession();
       if (message.operation === "get_config") {
         this.send({ ...reply, success: true, data: { configuration: sessionConfiguration(session) } });
         return;
       }
-      const modelPage = await this.context.model.list();
-      const models = (modelPage.data || []).map((model) => ({
-        provider: model.providerID,
-        id: model.id,
-        name: model.name || model.id,
-        thinkingLevels: (model.variants || [])
-          .map((variant) => variant.id)
-          .filter((level) => THINKING_LEVELS.has(level)),
-      }));
+      const models = [];
+      let cursor;
+      const seenCursors = new Set();
+      do {
+        const modelPage = cursor
+          ? await this.context.model.list({ cursor })
+          : await this.context.model.list();
+        for (const model of modelPage?.data || []) {
+          models.push({
+            provider: model.providerID,
+            id: model.id,
+            name: model.name || model.id,
+            thinkingLevels: (model.variants || [])
+              .map((variant) => variant.id)
+              .filter((level) => THINKING_LEVELS.has(level)),
+          });
+        }
+        const next = modelPage?.cursor?.next || undefined;
+        if (!next || seenCursors.has(next)) break;
+        seenCursors.add(next);
+        cursor = next;
+      } while (cursor);
       if (message.operation === "get_models") {
         this.send({
           ...reply,
@@ -712,7 +943,7 @@ class SessionBridge {
         return;
       }
       if (message.operation !== "configure") throw new Error("Unsupported session operation");
-      if (this.busy) {
+      if (this.busy || this.pendingMessages.size > 0 || this.permissions.size > 0 || this.runningInputs.size > 0) {
         this.send({ ...reply, success: false, error: { code: "busy", message: "Session is busy" } });
         return;
       }
@@ -760,39 +991,171 @@ class SessionBridge {
         success: false,
         error: { code: "runtime_error", message: errorText(error) },
       });
+    } finally {
+      if (acquiredConfigure) this.configuring = false;
     }
   }
 
   async startSession(message) {
+    const requestId = message.requestId;
+    let trackedActive = false;
     try {
       if (!this.adapter.launchEnabled) throw new Error("Remote launch is disabled");
       if (message.runtime) throw new Error(`OpenCode cannot launch runtime: ${message.runtime}`);
-      if (message.createNew !== true || !message.cwd) throw new Error("Expected a new OpenCode session with a directory");
-      const session = await this.context.session.create({
-        location: { directory: message.cwd },
-        metadata: { toiletPiLaunchRequestId: message.requestId || null },
+      if (message.createNew !== true) throw new Error("Expected a new OpenCode session with a directory");
+      if (typeof requestId !== "string" || !requestId.trim() || requestId.length > 256) {
+        throw new Error("Invalid launch requestId");
+      }
+      const cwd = message.cwd;
+      if (typeof cwd !== "string" || !cwd.trim() || cwd.length > 4096 || cwd.includes("\0")) {
+        throw new Error("Invalid launch directory");
+      }
+      if (process.platform === "win32" && /^(\\\\|\/\/)/.test(cwd)) {
+        throw new Error("UNC paths are not supported for remote launch");
+      }
+      if (!path.isAbsolute(cwd)) {
+        throw new Error("Launch directory must be an absolute path");
+      }
+      // This adapter can only subscribe to and serve sessions in its own location.
+      if (!sameDirectory(cwd, this.adapter.locationDirectory)) {
+        throw new Error("Launch from an OpenCode session in the target directory");
+      }
+      const existingLedger = this.adapter.launchLedger.get(requestId);
+      if (existingLedger) {
+        if (!sameDirectory(existingLedger.cwd, cwd)) {
+          throw new Error("Launch requestId already used with a different directory");
+        }
+        this.send({ type: "runner_status", requestId, status: "starting" });
+        return;
+      }
+      const inFlight = this.adapter.activeLaunches.get(requestId);
+      if (inFlight) {
+        if (!sameDirectory(inFlight.cwd, cwd)) {
+          throw new Error("Launch requestId already in progress with a different directory");
+        }
+        await inFlight.promise;
+        this.send({ type: "runner_status", requestId, status: "starting" });
+        return;
+      }
+      if (this.adapter.activeLaunches.size >= MAX_CONCURRENT_LAUNCHES) {
+        throw new Error("Too many concurrent session launches");
+      }
+      let resolveLaunch;
+      let rejectLaunch;
+      const promise = new Promise((resolve, reject) => {
+        resolveLaunch = resolve;
+        rejectLaunch = reject;
       });
-      const bridge = this.adapter.ensureBridge(session, message.requestId || null);
-      bridge?.start();
-      this.send({
-        type: "runner_status",
-        requestId: message.requestId,
-        status: "starting",
-      });
+      // Prevent unhandled rejection if no duplicate waiter attaches.
+      promise.catch(() => {});
+      this.adapter.activeLaunches.set(requestId, { cwd, promise });
+      trackedActive = true;
+      try {
+        const isDir = await this.adapter.checkDirectory(cwd).catch(() => false);
+        if (!isDir) throw new Error("Launch directory does not exist");
+        const session = await this.context.session.create({
+          location: { directory: cwd },
+          metadata: { toiletPiLaunchRequestId: requestId },
+        });
+        this.adapter.launchLedger.set(requestId, { cwd, sessionID: session.id });
+        while (this.adapter.launchLedger.size > MAX_LAUNCH_LEDGER) {
+          const oldest = this.adapter.launchLedger.keys().next().value;
+          this.adapter.launchLedger.delete(oldest);
+        }
+        if (sameDirectory(sessionDirectory(session), this.adapter.locationDirectory)) {
+          this.adapter.ensureBridge(session, requestId);
+        }
+        resolveLaunch(session);
+        this.send({
+          type: "runner_status",
+          requestId,
+          status: "starting",
+        });
+      } catch (error) {
+        rejectLaunch(error);
+        throw error;
+      }
     } catch (error) {
       this.send({
         type: "runner_status",
-        requestId: message.requestId,
+        requestId,
         status: "error",
         error: errorText(error),
       });
+    } finally {
+      if (trackedActive) this.adapter.activeLaunches.delete(requestId);
+    }
+  }
+
+  appendStreamDelta(kind, delta) {
+    const str = String(delta ?? "");
+    if (!str) return;
+    if (kind === "text") {
+      if (this.streamTextTruncated) return;
+      const deltaBytes = Buffer.byteLength(str);
+      if (this.streamTextBytes + deltaBytes <= MAX_TEXT_BYTES) {
+        this.streamText += str;
+        this.streamTextBytes += deltaBytes;
+      } else {
+        this.streamText = boundedText(this.streamText + str, MAX_TEXT_BYTES);
+        this.streamTextBytes = Buffer.byteLength(this.streamText);
+        this.streamTextTruncated = true;
+      }
+    } else {
+      if (this.streamThinkingTruncated) return;
+      const deltaBytes = Buffer.byteLength(str);
+      if (this.streamThinkingBytes + deltaBytes <= MAX_TEXT_BYTES) {
+        this.streamThinking += str;
+        this.streamThinkingBytes += deltaBytes;
+      } else {
+        this.streamThinking = boundedText(this.streamThinking + str, MAX_TEXT_BYTES);
+        this.streamThinkingBytes = Buffer.byteLength(this.streamThinking);
+        this.streamThinkingTruncated = true;
+      }
+    }
+  }
+
+  flushStreamUpdate() {
+    this.clearStreamTimer();
+    this.lastStreamEmitAt = Date.now();
+    this.emit({
+      type: "assistant_stream_update",
+      text: this.streamText,
+      thinkingText: this.streamThinking,
+    });
+  }
+
+  scheduleStreamUpdate() {
+    const now = Date.now();
+    const elapsed = now - this.lastStreamEmitAt;
+    if (elapsed >= STREAM_THROTTLE_MS) {
+      this.flushStreamUpdate();
+      return;
+    }
+    if (!this.streamFlushTimer) {
+      this.streamFlushTimer = setTimeout(() => {
+        this.streamFlushTimer = null;
+        if (this.streaming && !this.stopped) this.flushStreamUpdate();
+      }, STREAM_THROTTLE_MS - elapsed);
+      this.streamFlushTimer.unref?.();
     }
   }
 
   async handleEvent(event) {
+    if (this.stopped) return;
     if (event.type === "session.renamed") {
       this.session.title = event.data.title;
       this.emit({ type: "session_name", sessionName: event.data.title });
+      return;
+    }
+    if (event.type === "session.compacted" || event.type === "session.compact") {
+      if (this.isOpen() && !this.stopped) {
+        try {
+          await this.sendHello(this.socket);
+        } catch (error) {
+          this.adapter.log(`compaction refresh failed for ${this.sessionID}: ${errorText(error)}`);
+        }
+      }
       return;
     }
     if (event.type === "permission.asked") {
@@ -803,6 +1166,8 @@ class SessionBridge {
     if (event.type === "permission.replied") {
       const request = this.permissions.get(event.data.requestID);
       this.permissions.delete(event.data.requestID);
+      this.lastPermissionClosedAt = Date.now();
+      this.helloResolvedPermissions?.add(event.data.requestID);
       const label = event.data.reply === "reject"
         ? "❌ Denied"
         : event.data.reply === "always"
@@ -844,11 +1209,22 @@ class SessionBridge {
         : event.type === "session.execution.interrupted"
           ? "aborted"
           : "failed";
-      for (const inputId of this.runningInputs) {
-        this.inputs.get(inputId).state = state;
-        this.inputStatus(inputId, state);
+      if (this.streaming) {
+        this.emit({ type: "assistant_stream_end" });
+      }
+      this.resetStreamState();
+      this.activeTools.clear();
+      for (const inputId of [...this.runningInputs]) {
+        this.setInputState(inputId, state);
       }
       this.runningInputs.clear();
+      if (this.pendingMessages.size === 0) {
+        for (const [inputId, entry] of [...this.inputs.entries()]) {
+          if (entry.state === "submitted") {
+            this.setInputState(inputId, "unknown");
+          }
+        }
+      }
       this.busy = false;
       this.emit({ type: "busy", busy: false });
       return;
@@ -867,7 +1243,7 @@ class SessionBridge {
           type: "queued_input_add",
           queuedInput: {
             inputId: this.queueInputID(event.data.inboxID),
-            text,
+            text: message?.text ?? boundedText(text),
             timestamp: event.created || Date.now(),
           },
         });
@@ -877,7 +1253,8 @@ class SessionBridge {
     if (event.type === "session.inbox.delivered") {
       const inputId = this.inputByMessage.get(event.data.inboxID);
       if (inputId) {
-        this.inputs.get(inputId).state = "running";
+        const entry = this.inputs.get(inputId);
+        if (entry) entry.state = "running";
         this.runningInputs.add(inputId);
         this.inputStatus(inputId, "running");
       }
@@ -889,6 +1266,7 @@ class SessionBridge {
       } else {
         // The item may already have been pending when this plugin loaded.
         const messages = await this.context.session.context({ sessionID: this.sessionID });
+        if (this.stopped) return;
         const delivered = messages.find((entry) => entry.id === event.data.inboxID);
         if (delivered?.type === "user" || delivered?.type === "synthetic") {
           for (const message of sanitizeOpenCodeMessage(delivered)) this.emit({ type: "message", message });
@@ -900,35 +1278,33 @@ class SessionBridge {
       this.pendingMessages.delete(event.data.inboxID);
       const inputId = this.inputByMessage.get(event.data.inboxID);
       if (inputId) {
-        this.inputs.get(inputId).state = "failed";
-        this.inputStatus(inputId, "failed");
+        this.setInputState(inputId, "failed");
       }
       this.emit({ type: "queued_input_remove", inputId: this.queueInputID(event.data.inboxID) });
       return;
     }
     if (event.type === "session.step.started") {
+      this.resetStreamState();
       this.streaming = true;
-      this.streamText = "";
-      this.streamThinking = "";
       this.emit({ type: "assistant_stream_start" });
       return;
     }
     if (event.type === "session.text.delta") {
-      this.streamText += event.data.delta;
-      this.emit({
-        type: "assistant_stream_update",
-        text: this.streamText,
-        thinkingText: this.streamThinking,
-      });
+      if (!this.streaming) {
+        this.streaming = true;
+        this.emit({ type: "assistant_stream_start" });
+      }
+      this.appendStreamDelta("text", event.data.delta);
+      this.scheduleStreamUpdate();
       return;
     }
     if (event.type === "session.reasoning.delta") {
-      this.streamThinking += event.data.delta;
-      this.emit({
-        type: "assistant_stream_update",
-        text: this.streamText,
-        thinkingText: this.streamThinking,
-      });
+      if (!this.streaming) {
+        this.streaming = true;
+        this.emit({ type: "assistant_stream_start" });
+      }
+      this.appendStreamDelta("thinking", event.data.delta);
+      this.scheduleStreamUpdate();
       return;
     }
     if (event.type === "session.tool.input.started") {
@@ -945,27 +1321,27 @@ class SessionBridge {
     }
     if (event.type === "session.tool.called") {
       const known = this.activeTools.get(event.data.id) || {};
-      known.args = event.data.input;
+      known.args = sanitizeStructuredData(event.data.input);
       known.startedAt = event.created;
       this.activeTools.set(event.data.id, known);
       this.emit({
         type: "tool_update",
         toolCallId: event.data.id,
         toolName: known.toolName,
-        args: event.data.input,
+        args: known.args,
       });
       return;
     }
     if (event.type === "session.tool.progress") {
       const known = this.activeTools.get(event.data.id) || {};
-      known.details = event.data.metadata;
+      known.details = sanitizeStructuredData(event.data.metadata);
       this.activeTools.set(event.data.id, known);
       this.emit({
         type: "tool_update",
         toolCallId: event.data.id,
         toolName: known.toolName,
         args: known.args,
-        details: event.data.metadata,
+        details: known.details,
       });
       return;
     }
@@ -997,7 +1373,12 @@ class SessionBridge {
     if (event.type === "session.shell.started" || event.type === "session.shell.ended") {
       const { shell, output } = event.data;
       if (event.type === "session.shell.started") {
-        this.emit({ type: "tool_start", toolName: "shell", toolCallId: shell.id, args: { command: shell.command } });
+        this.emit({
+          type: "tool_start",
+          toolName: "shell",
+          toolCallId: shell.id,
+          args: sanitizeStructuredData({ command: shell.command }),
+        });
       } else {
         const [message] = sanitizeOpenCodeMessage({
           type: "shell", id: shell.id, shellID: shell.id, command: shell.command,
@@ -1010,10 +1391,12 @@ class SessionBridge {
       return;
     }
     if (event.type === "session.step.ended" || event.type === "session.step.failed") {
+      this.clearStreamTimer();
       this.streaming = false;
       this.emit({ type: "assistant_stream_end" });
       try {
         const messages = await this.context.session.context({ sessionID: this.sessionID });
+        if (this.stopped) return;
         const message = messages.find((entry) => entry.id === event.data.assistantMessageID);
         for (const sanitized of sanitizeOpenCodeMessage(message)) {
           // Tools publish their own results, including those that finish after the step.
@@ -1022,8 +1405,7 @@ class SessionBridge {
       } catch (error) {
         this.adapter.log(`could not read final message for ${this.sessionID}: ${errorText(error)}`);
       }
-      this.streamText = "";
-      this.streamThinking = "";
+      this.resetStreamState();
     }
   }
 }

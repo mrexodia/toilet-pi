@@ -112,9 +112,6 @@ select { background: var(--panel2); color: var(--text); border: 1px solid var(--
 .tile:hover, .tile.sel { box-shadow: 0 0 0 2px #fff inset; z-index: 1; }
 .tile.enter { opacity: 0; transform: scale(.6); }
 .tile.leave { opacity: 0; transform: scale(.6); width: 0 !important; padding: 0; margin-right: -2px; }
-.tile.flash { animation: flash 1s ease-out; }
-@keyframes flash { 0% { filter: brightness(2.2); } 100% { filter: none; } }
-.tile.hot { box-shadow: 0 0 0 2px var(--req) inset; }
 .empty { color: var(--dim); padding: 20px 4px; }
 
 /* ---------------------------------------------------------------- requests */

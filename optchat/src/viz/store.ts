@@ -79,15 +79,25 @@ export class DurableReader {
 	constructor(file: string) {
 		this.file = file;
 		if (!existsSync(file)) throw new Error(`no memory at ${file}: is this an optchat home?`);
-		let db: DatabaseSync;
+		let db: DatabaseSync | undefined;
 		try {
 			db = new DatabaseSync(file, { readOnly: true });
 			db.prepare("SELECT 1 FROM documents LIMIT 1").get();
 		} catch (error) {
+			try {
+				db?.close();
+			} catch {}
 			// A WAL database whose -shm file is gone cannot be opened read-only; read it without ever writing.
 			if (String(error).includes("no such table")) throw new Error(`${file} is not an optchat store`);
 			db = new DatabaseSync(file);
-			db.exec("PRAGMA query_only = 1");
+			try {
+				db.exec("PRAGMA query_only = 1");
+			} catch (e) {
+				try {
+					db.close();
+				} catch {}
+				throw e;
+			}
 		}
 		db.exec("PRAGMA busy_timeout = 5000");
 		this.#db = db;
@@ -110,10 +120,44 @@ export class DurableReader {
 	read<T>(run: () => T): T {
 		this.#db.exec("BEGIN");
 		try {
-			return run();
-		} finally {
+			const out = run();
 			this.#db.exec("COMMIT");
+			return out;
+		} catch (error) {
+			try {
+				this.#db.exec("ROLLBACK");
+			} catch {}
+			throw error;
 		}
+	}
+
+	/** The root conversation id, even before the chat document exists. */
+	rootConversationId(): number | undefined {
+		if (this.conversationId !== undefined) return this.conversationId;
+		if (this.chatDoc() !== undefined) return this.conversationId;
+		const row = this.#q(
+			`SELECT id FROM conversations ORDER BY (owner_conversation_id IS NOT NULL), (owner_task_id IS NOT NULL), id LIMIT 1`,
+		).get() as { id: number } | undefined;
+		if (row !== undefined) this.conversationId = row.id;
+		return this.conversationId;
+	}
+
+	/** Materialize a conversation-scoped singleton or family document without mutating the store. */
+	doc<T>(kind: string, key?: string): T | undefined {
+		const owner = this.rootConversationId();
+		if (owner === undefined) return undefined;
+		const row = (
+			key === undefined
+				? this.#q(
+						`SELECT id FROM documents WHERE kind = ? AND scope_kind = 'conversation' AND owner_id = ? AND family = 0
+						 AND retired_at IS NULL ORDER BY created_at DESC LIMIT 1`,
+					).get(JSON.stringify(kind), owner)
+				: this.#q(
+						`SELECT id FROM documents WHERE kind = ? AND scope_kind = 'conversation' AND owner_id = ? AND family = 1
+						 AND key_value = ? AND retired_at IS NULL ORDER BY created_at DESC LIMIT 1`,
+					).get(JSON.stringify(kind), owner, JSON.stringify(key))
+		) as { id: number } | undefined;
+		return row === undefined ? undefined : (this.#materialize(row.id) as T | undefined);
 	}
 
 	/** The chat document's id, found once it exists. */
@@ -316,7 +360,14 @@ export class History {
 			this.#closeBurst();
 			// Commits before the first recorded time take it.
 			const known = this.frames.find((f) => f.t > 0)?.t;
-			if (known !== undefined) for (const f of this.frames) if (f.t === 0) f.t = known;
+			if (known !== undefined) {
+				for (let i = 0; i < this.frames.length; i++) {
+					if (this.frames[i]!.t === 0) {
+						this.frames[i]!.t = known;
+						changed.from = Math.min(changed.from, i);
+					}
+				}
+			}
 		});
 		return changed.from;
 	}
@@ -346,8 +397,6 @@ export class History {
 	#step(revision: Revision, built: { key: string; size: number }[], kinds: Map<number, Kind>): void {
 		const chat = this.chat;
 		const beforeCount = chat.count;
-		const started: [string, number][] = [];
-		const ended: string[] = [];
 		const ops = revision.kind === "base" ? undefined : (JSON.parse(revision.content) as Op[]);
 		// Most commits only start or end a compaction: copy what they cannot change only when they touch it.
 		const touched = new Set<string | number>();
@@ -356,18 +405,26 @@ export class History {
 				touched.add("*");
 				continue;
 			}
-			const path = op[1];
-			touched.add(path[0]!);
-			if (path[0] !== "busy") continue;
-			if (op[0] === "s" && path.length === 2) started.push([String(path[1]), Number(op[2])]);
-			else if (op[0] === "d" && path.length === 2) ended.push(String(path[1]));
+			touched.add(op[1][0]!);
 		}
 		const touches = (key: string) => touched.has(key) || touched.has("*");
+		const beforeBusy = touches("busy") ? { ...(chat.busy ?? {}) } : undefined;
 		const beforeView = touches("view") ? copyParts(chat.view?.parts) : undefined;
 		const beforeSeen = touches("seen") ? copyParts(chat.seen?.parts) : undefined;
 		const beforeTurn = touches("turn") ? JSON.stringify(chat.turn ?? null) : undefined;
 		this.chat = ops === undefined ? { ...initialChat(), ...(JSON.parse(revision.content) as ChatState) } : apply(chat, ops);
 		const now = this.chat;
+		const started: [string, number][] = [];
+		const ended: string[] = [];
+		if (beforeBusy !== undefined) {
+			const nowBusy = now.busy ?? {};
+			for (const [key, task] of Object.entries(nowBusy)) {
+				if (!(key in beforeBusy) || beforeBusy[key] !== task) started.push([key, Number(task)]);
+			}
+			for (const key of Object.keys(beforeBusy)) {
+				if (!(key in nowBusy)) ended.push(key);
+			}
+		}
 		for (const [key, task] of started) this.#pending.set(key, { key, from: revision.seq, task });
 
 		const frame: Frame = { seq: revision.seq, t: this.#clock };

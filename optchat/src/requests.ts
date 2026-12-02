@@ -162,11 +162,12 @@ type Row = {
 const META = "id, started, ended, kind, label, provider, model, api, usage, stop, error, payload IS NOT NULL AS has_payload, bytes";
 
 function meta(row: Row): RequestMeta {
+	const kind: RequestKind = row.kind === "turn" || row.kind === "compaction" || row.kind === "other" ? row.kind : "other";
 	return {
 		id: row.id,
 		started: row.started,
 		ended: row.ended,
-		kind: row.kind as RequestKind,
+		kind,
 		label: row.label,
 		provider: row.provider,
 		model: row.model,
@@ -214,14 +215,24 @@ export class RequestLog {
 	/** Open an existing log to read, beside the agent that writes it; undefined when there is none. */
 	static openReadOnly(file: string): RequestLog | undefined {
 		if (!existsSync(file)) return undefined;
-		let db: DatabaseSync;
+		let db: DatabaseSync | undefined;
 		try {
 			db = new DatabaseSync(file, { readOnly: true });
 			db.prepare("SELECT 1 FROM requests LIMIT 1").get();
 		} catch {
+			try {
+				db?.close();
+			} catch {}
 			// A WAL database without its -shm file cannot be opened read-only; read it without ever writing.
 			db = new DatabaseSync(file);
-			db.exec("PRAGMA query_only = 1");
+			try {
+				db.exec("PRAGMA query_only = 1");
+			} catch (error) {
+				try {
+					db.close();
+				} catch {}
+				throw error;
+			}
 		}
 		db.exec("PRAGMA busy_timeout = 2000");
 		return new RequestLog(file, db, { maxBytes: Number.POSITIVE_INFINITY, report: () => {}, readonly: true });
@@ -294,8 +305,8 @@ export class RequestLog {
 		this.#write("payload", () => {
 			const blobs = new Map<string, string>();
 			const { json, bytes } = pack(payload, blobs);
-			this.#db.prepare("UPDATE requests SET payload = ?, bytes = bytes + ? WHERE id = ?").run(json, bytes, id);
-			this.#refs(id, blobs);
+			const res = this.#db.prepare("UPDATE requests SET payload = ?, bytes = bytes + ? WHERE id = ?").run(json, bytes, id);
+			if (res.changes > 0) this.#refs(id, blobs);
 		});
 	}
 
@@ -309,10 +320,10 @@ export class RequestLog {
 				u === undefined
 					? null
 					: { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite, totalTokens: u.totalTokens, cost: u.cost?.total ?? 0 };
-			this.#db
+			const res = this.#db
 				.prepare("UPDATE requests SET ended = ?, response = ?, usage = ?, stop = ?, error = ?, bytes = bytes + ? WHERE id = ?")
 				.run(now, json, JSON.stringify(usage), message.stopReason ?? null, message.errorMessage ?? null, bytes, id);
-			this.#refs(id, blobs);
+			if (res.changes > 0) this.#refs(id, blobs);
 		});
 	}
 
@@ -331,19 +342,29 @@ export class RequestLog {
 		return (pages - free) * page;
 	}
 
-	/** Drop the oldest requests, and the blobs only they used, until the log is under 90% of its limit. */
+	/** Drop the oldest completed requests (and only unended ones if no completed rows remain), until under 90% of limit. */
 	prune(): void {
 		if (this.#readonly || this.size() <= this.#maxBytes) return;
 		this.#guard("prune", () => {
 			for (let round = 0; round < 64 && this.size() > this.#maxBytes * 0.9; round++) {
 				const total = (this.#db.prepare("SELECT COUNT(*) AS n FROM requests").get() as { n: number }).n;
 				if (total <= 1) break;
-				const cut = Math.max(1, Math.floor(total / 10));
-				const last = (this.#db.prepare("SELECT id FROM requests ORDER BY id LIMIT 1 OFFSET ?").get(cut - 1) as { id: number }).id;
+				const completed = (this.#db.prepare("SELECT COUNT(*) AS n FROM requests WHERE ended IS NOT NULL").get() as { n: number }).n;
+				const onlyEnded = completed > 0;
+				const pool = onlyEnded ? completed : total - 1;
+				if (pool <= 0) break;
+				const cut = Math.max(1, Math.min(pool, Math.floor(total / 10)));
+				const ids = (
+					this.#db
+						.prepare(onlyEnded ? "SELECT id FROM requests WHERE ended IS NOT NULL ORDER BY id LIMIT ?" : "SELECT id FROM requests ORDER BY id LIMIT ?")
+						.all(cut) as { id: number }[]
+				).map((r) => r.id);
+				if (ids.length === 0) break;
+				const placeholders = ids.map(() => "?").join(",");
 				this.#db.exec("BEGIN IMMEDIATE");
 				try {
-					this.#db.prepare("DELETE FROM refs WHERE request <= ?").run(last);
-					this.#db.prepare("DELETE FROM requests WHERE id <= ?").run(last);
+					this.#db.prepare(`DELETE FROM refs WHERE request IN (${placeholders})`).run(...ids);
+					this.#db.prepare(`DELETE FROM requests WHERE id IN (${placeholders})`).run(...ids);
 					this.#db.exec("DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM refs WHERE refs.hash = blobs.hash)");
 					this.#db.exec("COMMIT");
 				} catch (error) {
@@ -361,11 +382,6 @@ export class RequestLog {
 	list(after = 0, limit = 1000): RequestMeta[] {
 		const rows = this.#db.prepare(`SELECT ${META} FROM requests WHERE id > ? ORDER BY id LIMIT ?`).all(after, limit) as Row[];
 		return rows.map(meta);
-	}
-
-	/** The ids of the requests still running: their rows will change. */
-	running(): number[] {
-		return (this.#db.prepare("SELECT id FROM requests WHERE ended IS NULL ORDER BY id").all() as { id: number }[]).map((r) => r.id);
 	}
 
 	byIds(ids: readonly number[]): RequestMeta[] {
@@ -416,14 +432,20 @@ export function recordRequests(models: Models, log: RequestLog): Models {
 	const streamSimple: Models["streamSimple"] = (model, context, options) => {
 		const id = log.begin(model, context, settingsOf(options as Record<string, unknown> | undefined));
 		if (id === undefined) return models.streamSimple(model, context, options);
-		const stream = models.streamSimple(model, context, {
-			...options,
-			onPayload: async (payload, resolved) => {
-				const out = (await options?.onPayload?.(payload, resolved)) ?? payload;
-				log.payload(id, out);
-				return out;
-			},
-		});
+		let stream: ReturnType<Models["streamSimple"]>;
+		try {
+			stream = models.streamSimple(model, context, {
+				...options,
+				onPayload: async (payload, resolved) => {
+					const out = (await options?.onPayload?.(payload, resolved)) ?? payload;
+					log.payload(id, out);
+					return out;
+				},
+			});
+		} catch (error) {
+			log.fail(id, error);
+			throw error;
+		}
 		stream.result().then(
 			(message) => log.end(id, message),
 			(error: unknown) => log.fail(id, error),

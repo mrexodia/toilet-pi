@@ -7,10 +7,15 @@ import test from "node:test";
 import { OpenCodeToiletPiAdapter } from "../opencode/server/adapter.js";
 import guiBundle from "../opencode/gui.cjs";
 import tui from "../opencode/tui.ts";
+import { startTabReporter } from "../opencode/tabs.js";
 import {
+  MAX_TEXT_BYTES,
+  boundedEntryId,
+  boundedText,
   readHistoryPage,
   sanitizeOpenCodeHistory,
   sanitizeOpenCodeMessage,
+  sanitizeStructuredData,
 } from "../opencode/server/history.js";
 
 class FakeSocket extends EventEmitter {
@@ -39,11 +44,13 @@ class FakeSocket extends EventEmitter {
   }
 }
 
+const projectDir = path.resolve("project");
+
 function session(overrides = {}) {
   return {
     id: "ses_test",
     title: "OpenCode test",
-    location: { directory: "C:\\project" },
+    location: { directory: projectDir },
     model: { providerID: "openai", id: "gpt-test", variant: "high" },
     cost: 0.25,
     tokens: { input: 123 },
@@ -67,7 +74,7 @@ function contextFixture() {
     text: "hello",
   }];
   const context = {
-    location: { directory: "C:\\project" },
+    location: { directory: projectDir },
     session: {
       list: async ({ archived }) => {
         assert.equal(archived, false);
@@ -132,11 +139,13 @@ async function connectedFixture(t, fixture = contextFixture(), options = {}) {
   const sockets = [];
   const adapter = new OpenCodeToiletPiAdapter(fixture.context, {
     loadConfig: async () => ({ serverUrl: "ws://hub.test/ws", token: "secret" }),
+    checkDirectory: async () => true,
     createSocket: () => {
       const socket = new FakeSocket();
       sockets.push(socket);
       return socket;
     },
+    log() {},
     ...options,
   });
   await adapter.start();
@@ -225,7 +234,7 @@ test("OpenCode adapter mirrors a session and dispatches tracked native prompts",
 
   const hello = sockets[0].sent.find((message) => message.type === "hello");
   assert.equal(hello.sessionGuid, "ses_test");
-  assert.equal(hello.cwd, "C:\\project");
+  assert.equal(hello.cwd, projectDir);
   assert.equal(hello.configuration.thinkingLevel, "high");
   assert(hello.capabilities.includes("agent_settled_v1"));
   assert.deepEqual(hello.history.map((message) => message.text), ["hello"]);
@@ -300,7 +309,7 @@ test("launch rejects disabled and mismatched runtimes and keeps the remotely lau
     if (previous === undefined) delete process.env.TOILET_PI_DISABLE_LAUNCH;
     else process.env.TOILET_PI_DISABLE_LAUNCH = previous;
   });
-  const command = { type: "start_background_session", cwd: "C:\\project", createNew: true, requestId: "launch" };
+  const command = { type: "start_background_session", cwd: projectDir, createNew: true, requestId: "launch" };
   process.env.TOILET_PI_DISABLE_LAUNCH = "1";
   const disabled = await connectedFixture(t);
   assert(!disabled.socket.sent[0].capabilities.includes("launch_new_v1"));
@@ -600,4 +609,321 @@ test("OpenCode permission prompts can be answered through tracked remote input",
   assert.deepEqual(states, ["submitted", "running", "settled"]);
 
   await adapter.stop();
+});
+
+test("pre-hello events are gated and sendHello merges concurrent permissions and guards socket replacement", async (t) => {
+  const fixture = contextFixture();
+  let resolveList;
+  fixture.context.permission.list = () => new Promise((resolve) => { resolveList = resolve; });
+  const sockets = [];
+  const adapter = new OpenCodeToiletPiAdapter(fixture.context, {
+    loadConfig: async () => ({ serverUrl: "ws://hub.test/ws", token: "secret" }),
+    createSocket: () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket;
+    },
+    log() {},
+  });
+  await adapter.start();
+  t.after(() => adapter.stop());
+  await adapter.setOpenTabs("terminal", ["ses_test"]);
+  const bridge = adapter.bridges.get("ses_test");
+  sockets[0].open();
+  await tick();
+
+  // While sendHello is blocked on permission.list(), events must not be emitted before hello.
+  await bridge.handleEvent({ type: "session.renamed", data: { title: "Before hello" } });
+  await bridge.handleEvent({
+    type: "permission.asked",
+    data: { id: "perm-concurrent", action: "shell", resources: ["ls"] },
+  });
+  assert.equal(sockets[0].sent.length, 0);
+
+  resolveList([{ id: "perm-listed", action: "read", resources: ["file.txt"] }]);
+  await tick();
+  await tick();
+
+  assert.equal(sockets[0].sent[0].type, "hello");
+  assert(bridge.permissions.has("perm-concurrent"), "concurrent permission.asked should be preserved");
+  assert(bridge.permissions.has("perm-listed"), "listed permission should be merged");
+  const permIds = sockets[0].sent[0].history.map(m => m.entryId);
+  assert(permIds.includes("toilet-pi-permission-perm-concurrent"));
+  assert(permIds.includes("toilet-pi-permission-perm-listed"));
+
+  // After hello, live events flow normally.
+  await bridge.handleEvent({ type: "session.renamed", data: { title: "After hello" } });
+  assert.equal(sockets[0].sent.at(-1).event.type, "session_name");
+});
+
+test("unhandled rejection safety in socket message handler and terminate archiving when interrupt fails", async (t) => {
+  const fixture = contextFixture();
+  const logged = [];
+  fixture.context.session.interrupt = async () => { throw new Error("interrupt failed"); };
+  const { bridge, socket } = await connectedFixture(t, fixture, { log: msg => logged.push(msg) });
+
+  // terminate_session should still archive even when interrupt() rejects.
+  socket.emit("message", Buffer.from(JSON.stringify({ type: "terminate_session" })));
+  await tick();
+  await tick();
+  assert.deepEqual(fixture.updates, [{ sessionID: "ses_test", archived: true }]);
+
+  // control terminate should reply and archive even when interrupt() rejects.
+  fixture.updates.length = 0;
+  socket.emit("message", Buffer.from(JSON.stringify({
+    type: "control_command",
+    requestId: "term-1",
+    sessionGuid: "ses_test",
+    operation: "terminate",
+  })));
+  await tick();
+  await tick();
+  const reply = socket.sent.find(m => m.type === "control_response" && m.requestId === "term-1");
+  assert.equal(reply.success, true);
+  assert.deepEqual(fixture.updates, [{ sessionID: "ses_test", archived: true }]);
+
+  // Unexpected throw inside handleServerMessage must be caught inside socket.on("message").
+  bridge.handleServerMessage = async () => { throw new Error("unexpected handler crash"); };
+  socket.emit("message", Buffer.from(JSON.stringify({ type: "noop" })));
+  await tick();
+  assert(logged.some(line => line.includes("unexpected handler crash")));
+});
+
+test("adapter.stop() prevents zombie bridges from in-flight setOpenTabs or handleEvent", async () => {
+  const fixture = contextFixture();
+  const resolvers = [];
+  fixture.context.session.get = () => new Promise(resolve => { resolvers.push(resolve); });
+  const adapter = new OpenCodeToiletPiAdapter(fixture.context, {
+    loadConfig: async () => ({ serverUrl: "ws://hub.test/ws", token: "secret" }),
+    createSocket: () => new FakeSocket(),
+    log() {},
+  });
+  await adapter.start();
+  const pendingTabs = adapter.setOpenTabs("desktop", ["ses_test"]);
+  const pendingUnarchive = adapter.handleEvent({ type: "session.unarchived", data: { sessionID: "ses_test" } });
+  await adapter.stop();
+  for (const resolve of resolvers) resolve(session());
+  await Promise.all([pendingTabs, pendingUnarchive]);
+  assert.equal(adapter.bridges.size, 0);
+  assert.equal(adapter.ensureBridge(session()), null);
+});
+
+test("bounded structured data, streaming cap/throttle, and cursor <= 128 chars", async (t) => {
+  // Cyclic and deep objects are safely bounded.
+  const cyclic = { big: "x".repeat(100_000), deep: {} };
+  cyclic.self = cyclic;
+  let cur = cyclic.deep;
+  for (let i = 0; i < 12; i++) { cur.next = {}; cur = cur.next; }
+  const sanitized = sanitizeStructuredData(cyclic);
+  assert.equal(sanitized.self, "[circular]");
+  assert(Buffer.byteLength(JSON.stringify(sanitized)) < 24 * 1024);
+
+  // Surrogate pair safety in boundedText.
+  const emoji = "😀".repeat(20);
+  const cut = boundedText(emoji, 50);
+  assert(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(cut), "boundedText must not split surrogate pairs");
+
+  // Shell negative/NaN durationMs and synthetic undefined text.
+  const [shellRow] = sanitizeOpenCodeMessage({
+    type: "shell", id: "sh_neg", shellID: "sh_neg", command: "echo",
+    status: "exited", exit: 0, output: { output: "ok" },
+    time: { created: 100, completed: 50 },
+  });
+  assert.equal(shellRow.durationMs, 0);
+  const [shellNan] = sanitizeOpenCodeMessage({
+    type: "shell", id: "sh_nan", shellID: "sh_nan", command: "echo",
+    status: "exited", exit: 0, output: { output: "ok" },
+    time: { created: undefined, completed: 50 },
+  });
+  assert.equal(shellNan.durationMs, undefined);
+  const [synthRow] = sanitizeOpenCodeMessage({
+    type: "synthetic", id: "syn_1", description: "cmd",
+    metadata: { source: "shell", jobID: "j1", shellID: "s1", state: "completed", exit: 0 },
+    text: undefined,
+  });
+  assert.equal(synthRow.text, "");
+
+  // Long composite entryId and long messageID stay <= 128 chars deterministically.
+  const longPart = "p".repeat(100);
+  const longMsg = "m".repeat(100);
+  const idA = boundedEntryId(`${longMsg}:${longPart}`);
+  const idB = boundedEntryId(`${longMsg}:${longPart}`);
+  assert.equal(idA, idB);
+  assert(idA.length <= 128);
+
+  const { bridge, socket, fixture } = await connectedFixture(t);
+  const longInputId = "i".repeat(128);
+  await bridge.dispatchInput("hello", longInputId, "prompt");
+  assert(fixture.prompts[0].id.length <= 128);
+
+  // Streaming deltas are capped at MAX_TEXT_BYTES and throttled.
+  await bridge.handleEvent({ type: "session.step.started", data: {} });
+  for (let i = 0; i < 40; i++) {
+    await bridge.handleEvent({ type: "session.text.delta", data: { delta: "z".repeat(4096) } });
+  }
+  assert(Buffer.byteLength(bridge.streamText) <= MAX_TEXT_BYTES);
+  const streamUpdates = socket.sent.filter(m => m.event?.type === "assistant_stream_update");
+  assert(streamUpdates.length < 10, `expected throttled updates, got ${streamUpdates.length}`);
+
+  // Live tool_update sanitizes huge args/details.
+  await bridge.handleEvent({ type: "session.tool.called", created: 1, data: { id: "t1", input: { payload: "y".repeat(100_000) } } });
+  const toolUpdate = socket.sent.findLast(m => m.event?.type === "tool_update");
+  assert(Buffer.byteLength(JSON.stringify(toolUpdate.event.args)) < 24 * 1024);
+});
+
+test("permission prompt TOCTOU protection, resource capping, and failure handling", async (t) => {
+  const fixture = contextFixture();
+  const { bridge, socket } = await connectedFixture(t, fixture);
+  const resources = Array.from({ length: 25 }, (_, i) => `res-\`${i}\`\ninjected`);
+  await bridge.handleEvent({
+    type: "permission.asked",
+    created: 10,
+    data: { id: "perm-1", sessionID: "ses_test", action: "shell", resources },
+  });
+  const permMsg = socket.sent.findLast(m => m.event?.message?.stopReason === "permission").event.message;
+  assert.match(permMsg.text, /\.\.\. and 5 more/);
+  assert(!permMsg.text.includes("res-`0`"));
+  assert.match(permMsg.text, /`yes perm-1`/);
+  assert.doesNotMatch(permMsg.text, /just yes/);
+
+  // Bare "always" without explicit ID is not accepted as a permission reply.
+  await bridge.dispatchInput("always", "in-bare-always", "prompt");
+  assert.equal(fixture.permissionReplies.length, 0);
+
+  // Bare "yes" on steer/followUp is not intercepted as a permission reply.
+  await bridge.dispatchInput("yes", "in-steer-yes", "steer");
+  assert.equal(fixture.permissionReplies.length, 0);
+
+  // Failed permission.reply does NOT emit user notice and emits remote_input_failed.
+  fixture.context.permission.reply = async () => { throw new Error("reply failed"); };
+  await bridge.dispatchInput("yes perm-1", "in-fail-perm", "prompt");
+  assert(!socket.sent.some(m => m.event?.message?.remoteInputId === "in-fail-perm"));
+  assert(socket.sent.some(m => m.event?.type === "remote_input_failed" && m.event.inputId === "in-fail-perm"));
+});
+
+test("startSession validates cwd/requestId, deduplicates, enforces caps and location isolation", async (t) => {
+  const fixture = contextFixture();
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "tp-launch-"));
+  t.after(() => rm(tempDir, { recursive: true, force: true }));
+  fixture.context.location.directory = tempDir;
+  fixture.context.session.get = async () => session({ location: { directory: tempDir } });
+  const otherDir = await mkdtemp(path.join(os.tmpdir(), "tp-other-"));
+  t.after(() => rm(otherDir, { recursive: true, force: true }));
+
+  // Use default real fs.stat checkDirectory by passing undefined override.
+  const sockets = [];
+  const adapter = new OpenCodeToiletPiAdapter(fixture.context, {
+    loadConfig: async () => ({ serverUrl: "ws://hub.test/ws", token: "secret" }),
+    createSocket: () => { const s = new FakeSocket(); sockets.push(s); return s; },
+    log() {},
+  });
+  await adapter.start();
+  t.after(() => adapter.stop());
+  await adapter.setOpenTabs("terminal", ["ses_test"]);
+  sockets[0].open();
+  await tick();
+  const bridge = adapter.bridges.get("ses_test");
+
+  // Rejects relative path, nonexistent dir, missing requestId.
+  for (const bad of [
+    { type: "start_background_session", createNew: true, cwd: "relative/dir", requestId: "r1" },
+    { type: "start_background_session", createNew: true, cwd: path.join(tempDir, "does-not-exist"), requestId: "r2" },
+    { type: "start_background_session", createNew: true, cwd: tempDir, requestId: "" },
+  ]) {
+    await bridge.handleServerMessage(bad);
+    assert.equal(sockets[0].sent.at(-1).status, "error");
+  }
+
+  // Deduplicates same requestId+cwd and rejects mismatched cwd.
+  let created = 0;
+  fixture.context.session.create = async ({ location, metadata }) => {
+    created++;
+    return session({ id: `ses_new_${created}`, location, metadata });
+  };
+  await bridge.handleServerMessage({ type: "start_background_session", createNew: true, cwd: tempDir, requestId: "req-dup" });
+  await bridge.handleServerMessage({ type: "start_background_session", createNew: true, cwd: tempDir, requestId: "req-dup" });
+  assert.equal(created, 1);
+  assert.equal(sockets.length, 2); // No redundant bridge/socket!
+  await bridge.handleServerMessage({ type: "start_background_session", createNew: true, cwd: otherDir, requestId: "req-dup" });
+  assert.equal(sockets[0].sent.at(-1).status, "error");
+
+  // Reject an unservable launch before creating an orphan in the other directory.
+  await bridge.handleServerMessage({ type: "start_background_session", createNew: true, cwd: otherDir, requestId: "req-other" });
+  assert.equal(sockets[0].sent.at(-1).status, "error");
+  assert.match(sockets[0].sent.at(-1).error, /target directory/);
+  assert.equal(created, 1);
+});
+
+test("tabs.js evicts failing empty targets after WINDOW_LEASE_MS and survives listTabs errors", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"] });
+  let failRpc = false;
+  let calls = 0;
+  const client = {
+    rpc: () => ({
+      openTabs: async () => {
+        calls++;
+        if (failRpc) throw new Error("down");
+        return true;
+      },
+    }),
+  };
+  let shouldThrow = false;
+  let tabs = [{ server: "s", client, location: { directory: "/dir" }, sessionID: "a" }];
+  const stop = startTabReporter(() => {
+    if (shouldThrow) throw new Error("boom");
+    return tabs;
+  });
+  await tick();
+  assert.equal(calls, 1);
+
+  // listTabs throwing does not crash the reporter.
+  shouldThrow = true;
+  t.mock.timers.tick(1000);
+  await tick();
+  shouldThrow = false;
+
+  // Failing empty target backs off and is evicted after 120s WINDOW_LEASE_MS.
+  tabs = [];
+  failRpc = true;
+  t.mock.timers.tick(1000);
+  await tick();
+  const afterFirstFail = calls;
+  // Advance past lease time and trigger ticks; calls should eventually stop once evicted.
+  for (let i = 0; i < 130; i++) {
+    t.mock.timers.tick(1000);
+    await tick();
+  }
+  const callsAfterEviction = calls;
+  assert(callsAfterEviction > afterFirstFail);
+  for (let i = 0; i < 40; i++) {
+    t.mock.timers.tick(1000);
+    await tick();
+  }
+  assert.equal(calls, callsAfterEviction, "evicted failing empty target must not be retried indefinitely");
+  await stop();
+});
+
+test("TUI redacts URL tokens in error toasts and GUI ignores sessions without server", async () => {
+  const toasts = [];
+  let command;
+  const stopTui = tui.setup({
+    client: { rpc: () => ({ status: async () => { throw new Error("failed wss://h.test/ws?token=supersecret"); } }) },
+    keymap: { layer: fn => { command = fn().commands[0]; } },
+    data: { session: { get: () => undefined } },
+    ui: {
+      toast: { show: t => toasts.push(t) },
+      router: { current: () => ({ type: "session", sessionID: "a" }) },
+      tabs: { enabled: () => false, list: () => [] },
+    },
+  });
+  await command.run("status");
+  assert.equal(toasts.length, 1);
+  assert(!toasts[0].message.includes("supersecret"));
+  assert.match(toasts[0].message, /\[REDACTED\]/);
+  await stopTui();
+
+  const stopGui = guiBundle.default.setup({
+    tabs: { list: () => [{ session: { id: "s1", pending: false, location: { directory: "/x" } } }] },
+  });
+  await stopGui();
 });

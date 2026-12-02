@@ -12,32 +12,45 @@ export function createBackgroundLauncher({ getConnectUrl, hostId, extensionPath,
   runtime = detectRunnerRuntime({ env }), getDefaultRuntime = () => runtime,
   spawnWorker = spawn, timeoutMs = 10_000 } = {}) {
   const requests = new Map();
+  const inFlight = new Map();
   let launching = 0;
   return {
     async start(message) {
       const id = message?.requestId;
       if (typeof id !== "string" || !id || id.length > 256) throw new Error("A bounded launch request ID is required");
-      if (requests.has(id)) {
-        const known = requests.get(id);
-        if (known.cwd !== message.cwd || known.runtime !== message.runtime || message.createNew !== true) throw new Error("Launch request ID was used for different work");
+      const childRuntime = message.runtime ?? getDefaultRuntime();
+      const known = requests.get(id) ?? inFlight.get(id);
+      if (known) {
+        if (known.cwd !== message.cwd || known.runtime !== childRuntime || message.createNew !== true) {
+          throw new Error("Launch request ID was used for different work");
+        }
         return known.result;
       }
       if (message.createNew !== true) throw new Error("This runner can create sessions; inactive resume requires a supervisor");
-      const childRuntime = message.runtime ?? getDefaultRuntime();
       if (!["pi", "omp"].includes(childRuntime)) throw new Error("Launch runtime must be pi or omp");
       if (launching >= 8) throw new Error("Too many launches in progress");
       const cwd = message.cwd;
-      if (typeof cwd !== "string" || !path.isAbsolute(cwd) || cwd.length > 4096 || cwd.includes("\0")) {
+      if (
+        typeof cwd !== "string" ||
+        !path.isAbsolute(cwd) ||
+        cwd.length > 4096 ||
+        cwd.includes("\0") ||
+        /^(\\\\|\/\/)/.test(cwd)
+      ) {
         throw new Error("cwd must be an absolute path to an existing directory on this machine");
       }
       const connectUrl = getConnectUrl?.();
       if (!connectUrl) throw new Error("Configure the Toilet-Pi connection before launching");
       if (requests.size >= 256) throw new Error("Launch ledger is full; reload the launcher before starting more sessions");
       launching++;
-      // Remember before the first await: duplicate delivery must never launch another process.
+      // Track in-flight before the first await for duplicate deduplication, but
+      // only consume a permanent ledger slot once stat(cwd) confirms the directory.
+      const entry = { cwd, runtime: childRuntime, result: null };
       const result = (async () => {
         const directory = await stat(cwd).catch(() => null);
         if (!directory?.isDirectory()) throw new Error("Launch directory does not exist or is not accessible");
+        if (requests.size >= 256) throw new Error("Launch ledger is full; reload the launcher before starting more sessions");
+        requests.set(id, entry);
         const configEnv = launcherEnvironment(runtime, env);
         const config = resolveSupervisorRuntimeConfig({ env: configEnv });
         const target = config.targets.find(t => t.runtime === childRuntime);
@@ -77,8 +90,12 @@ export function createBackgroundLauncher({ getConnectUrl, hostId, extensionPath,
             if (error) finish(new Error("Could not configure the background launcher"));
           });
         });
-      })().finally(() => { launching--; });
-      requests.set(id, { cwd, runtime: message.runtime, result });
+      })().finally(() => {
+        launching--;
+        inFlight.delete(id);
+      });
+      entry.result = result;
+      inFlight.set(id, entry);
       return result;
     },
   };

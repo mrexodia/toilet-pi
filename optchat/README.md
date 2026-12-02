@@ -53,10 +53,10 @@ The home can carry more, loaded once at start and never from pi's global directo
   extension object or a function that receives a kit (`defineExtension`, `defineTool`, `Type`, `defineTask`,
   `section`, `hook`, ..., plus `home` and `env`) and returns one, so it needs no imports of its own.
 
-They reload in place: when a file under `skills/` or `extensions/` or `.env` changes, and when the agent calls its
-`reload` tool. The prompt tells the agent how to write a skill or an extension for itself, so "add yourself a tool
-for X" works: it writes the file, reloads, sees any error, and has the tool from its next step. A reload rewrites
-the cached prompt once.
+`.env` and `skills/` reload in place when files change; `extensions/` load at startup and when explicitly reloaded via
+the agent's `reload` tool or `/reload` (so newly created extension files are not auto-executed on watch). The prompt
+tells the agent how to write a skill or an extension for itself, so "add yourself a tool for X" works: it writes the
+file, reloads, sees any error, and has the tool from its next step. A reload rewrites the cached prompt once.
 
 ## Run
 
@@ -64,7 +64,7 @@ the cached prompt once.
 npm run optchat -- --home ~/optchat                      # a local chat: each line you type is a turn
 npm run optchat -- --home ~/optchat say "..."            # one turn
 npm run optchat -- --home ~/optchat serve               # a session on the Toilet-Pi hub, until stopped
-npm run optchat -- --home ~/optchat status | view | zoom ID [N [AT]] | compact | note "..."
+npm run optchat -- --home ~/optchat status | view | zoom ID [N [AT]] | page [FILE] | compact | note "..."
 npm run optchat -- --home ~/optchat viz                 # watch the memory being built, and see each request
 ```
 
@@ -106,7 +106,7 @@ Inactive discovery/history/resume still require the optional supervisor. Scoped 
 `input`; `agent_new` cannot use a token restricted to pre-existing session IDs. See [supervisor-free launch](../docs/cli.md#new-sessions-without-a-supervisor).
 
 Run `serve` as a service (systemd, launchd, Task Scheduler) so it is always up. One process owns a home directory at a
-time; `status`, `view` and `zoom` only read and can run beside it.
+time; `status`, `view`, `zoom` and `page` only read the store and can run beside it.
 
 ### Connection recovery
 

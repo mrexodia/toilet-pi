@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { WebSocketServer } from "ws";
 import {
   readToiletPiConfig,
   writeToiletPiConfig,
@@ -14,6 +18,10 @@ import {
   selectSupervisorTarget,
   SUPERVISOR_RUNTIMES,
 } from "../supervisor-runtime.js";
+import {
+  isRealpathInsideTargets,
+  isValidSupervisorCwdSyntax,
+} from "../supervisor.js";
 
 function sessionRecord(id, timestamp) {
   return `${JSON.stringify({
@@ -194,5 +202,140 @@ test("reads machine configuration from an OMP agent directory", async () => {
     assert.deepEqual(await readToiletPiConfig(ompAgentDir), expected);
   } finally {
     await rm(ompAgentDir, { recursive: true, force: true });
+  }
+});
+
+test("supervisor validates cwd syntax (including Windows UNC rejection) and target realpaths", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "toilet-pi-sup-check-"));
+  try {
+    const allowedDir = path.join(root, "sessions");
+    const outsideDir = path.join(root, "outside");
+    await mkdir(allowedDir, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    const insideFile = path.join(allowedDir, "ok.jsonl");
+    const outsideFile = path.join(outsideDir, "secret.jsonl");
+    await writeFile(insideFile, "{}\n");
+    await writeFile(outsideFile, "{}\n");
+
+    assert.equal(isValidSupervisorCwdSyntax(root), true);
+    assert.equal(isValidSupervisorCwdSyntax("relative/path"), false);
+    assert.equal(isValidSupervisorCwdSyntax("\\\\server\\share"), false);
+    assert.equal(isValidSupervisorCwdSyntax("\\\\?\\C:\\Windows"), false);
+    assert.equal(isValidSupervisorCwdSyntax("//server/share"), false);
+    assert.equal(isValidSupervisorCwdSyntax(`${root}\0evil`), false);
+
+    const targets = [{ runtime: "pi", sessionDir: allowedDir }];
+    assert.ok(await isRealpathInsideTargets(insideFile, targets));
+    assert.equal(await isRealpathInsideTargets(outsideFile, targets), null);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("supervisor rejects arbitrary sessionFile snapshots, invalid cwds, and uncatalogued resumes end-to-end", { timeout: 10_000 }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "toilet-pi-sup-e2e-"));
+  const piSessionDir = path.join(root, "pi-sessions");
+  const ompSessionDir = path.join(root, "omp-sessions");
+  const outsideSecret = path.join(root, "outside-secret.jsonl");
+  await mkdir(piSessionDir, { recursive: true });
+  await mkdir(ompSessionDir, { recursive: true });
+  await writeFile(
+    outsideSecret,
+    `${JSON.stringify({ type: "session", id: "outside-secret", cwd: root, timestamp: 1 })}\n`,
+  );
+  await writeSession(piSessionDir, "valid", "valid-session", 10);
+
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(server, "listening");
+  const messages = [];
+  let socket;
+  server.on("connection", (ws) => {
+    socket = ws;
+    ws.on("message", (data) => messages.push(JSON.parse(String(data))));
+  });
+
+  const waitFor = async (predicate) => {
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline) {
+      const hit = messages.find(predicate);
+      if (hit) return hit;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    throw new Error("Timed out waiting for supervisor message");
+  };
+
+  const supervisorScript = fileURLToPath(new URL("../supervisor.js", import.meta.url));
+  const child = spawn(process.execPath, [supervisorScript], {
+    env: {
+      ...process.env,
+      TOILET_PI_SERVER_URL: `ws://127.0.0.1:${server.address().port}/ws?token=sup-test`,
+      TOILET_PI_SESSION_DIR: piSessionDir,
+      TOILET_PI_OMP_SESSION_DIR: ompSessionDir,
+      TOILET_PI_SCAN_INTERVAL_MS: "NaN",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  try {
+    await waitFor((m) => m.type === "host_sessions");
+
+    // 1. Arbitrary sessionFile outside target sessionDir must be rejected with a static message.
+    socket.send(JSON.stringify({
+      type: "read_session_snapshot",
+      sessionGuid: "outside-secret",
+      sessionFile: outsideSecret,
+    }));
+    const snapErr = await waitFor(
+      (m) => m.type === "session_snapshot_error" && m.sessionGuid === "outside-secret",
+    );
+    assert.equal(snapErr.message, "Session file not found");
+    assert.equal(snapErr.message.includes(root), false);
+
+    // 2. Valid catalogued sessionGuid snapshot succeeds (even without sessionFile).
+    socket.send(JSON.stringify({
+      type: "read_session_snapshot",
+      sessionGuid: "valid-session",
+    }));
+    const snapOk = await waitFor(
+      (m) => m.type === "session_snapshot_data" && m.session?.sessionGuid === "valid-session",
+    );
+    assert.equal(snapOk.session.sessionGuid, "valid-session");
+
+    // 3. Invalid cwd (Windows UNC) is rejected without spawning.
+    socket.send(JSON.stringify({
+      type: "start_background_session",
+      requestId: "req-unc",
+      createNew: true,
+      cwd: "\\\\evil-server\\share",
+    }));
+    const uncErr = await waitFor((m) => m.type === "runner_status" && m.requestId === "req-unc");
+    assert.equal(uncErr.status, "error");
+
+    // 4. Flag-like sessionGuid or uncatalogued arbitrary sessionFile is rejected.
+    socket.send(JSON.stringify({
+      type: "start_background_session",
+      requestId: "req-flag",
+      createNew: false,
+      sessionGuid: "--malicious",
+      sessionFile: outsideSecret,
+    }));
+    const flagErr = await waitFor((m) => m.type === "runner_status" && m.requestId === "req-flag");
+    assert.equal(flagErr.status, "error");
+
+    socket.send(JSON.stringify({
+      type: "start_background_session",
+      requestId: "req-outside",
+      createNew: false,
+      sessionGuid: "outside-secret",
+      sessionFile: outsideSecret,
+    }));
+    const outsideErr = await waitFor((m) => m.type === "runner_status" && m.requestId === "req-outside");
+    assert.equal(outsideErr.status, "error");
+  } finally {
+    child.kill();
+    await once(child, "exit").catch(() => {});
+    for (const client of server.clients) client.terminate();
+    await new Promise((r) => server.close(r));
+    await rm(root, { recursive: true, force: true });
   }
 });

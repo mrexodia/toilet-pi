@@ -61,9 +61,13 @@ export class StreamedMessage {
 					break;
 				case "text_delta":
 				case "thinking_delta": {
+					const wantKind = change.type === "text_delta" ? "text" : "thinking";
 					const block = this.#blocks.get(change.contentIndex);
-					if (block === undefined) this.#blocks.set(change.contentIndex, { kind: change.type === "text_delta" ? "text" : "thinking", text: change.delta });
-					else block.text += change.delta;
+					if (block === undefined || block.kind !== wantKind) {
+						this.#blocks.set(change.contentIndex, { kind: wantKind, text: change.delta });
+					} else {
+						block.text += change.delta;
+					}
 					break;
 				}
 				default:
@@ -73,8 +77,8 @@ export class StreamedMessage {
 		const text = this.text;
 		const thinking = this.thinking;
 		const added = {
-			text: text.startsWith(this.#shownText) ? text.slice(this.#shownText.length) : text,
-			thinking: thinking.startsWith(this.#shownThinking) ? thinking.slice(this.#shownThinking.length) : thinking,
+			text: text.startsWith(this.#shownText) ? text.slice(this.#shownText.length) : "",
+			thinking: thinking.startsWith(this.#shownThinking) ? thinking.slice(this.#shownThinking.length) : "",
 		};
 		this.#shownText = text;
 		this.#shownThinking = thinking;

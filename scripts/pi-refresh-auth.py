@@ -51,6 +51,92 @@ def refresh_lock(path):
         # Do not unlink: another process may already have opened this inode.
 
 
+def windows_system32_tool(name, env=None):
+    source = env if env is not None else os.environ
+    system_root = source.get("SystemRoot") or source.get("WINDIR")
+    if not system_root:
+        return None
+    return str(Path(system_root) / "System32" / name)
+
+
+def resolve_pi_executable(raw_pi, env=None):
+    """Resolve --pi without Windows CWD hijacking for bare command names."""
+    source = env if env is not None else os.environ
+    expanded = os.path.expanduser(raw_pi)
+    if os.path.dirname(expanded) or os.path.splitdrive(expanded)[0]:
+        found = shutil.which(expanded, path=source.get("PATH", ""))
+        return os.path.abspath(found) if found else None
+
+    path_env = source.get("PATH", "")
+    if os.name == "nt":
+        # Python < 3.12 shutil.which() prepends CWD on Windows. Search explicit
+        # PATH directories directly and skip empty / current-directory entries.
+        pathext = source.get("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+        exts = [ext.strip() for ext in pathext.split(os.pathsep) if ext.strip()]
+        has_ext = bool(Path(expanded).suffix)
+        for raw_entry in path_env.split(os.pathsep):
+            entry = raw_entry.strip().strip('"')
+            if not entry or entry in (".", ".\\", "./"):
+                continue
+            candidates = (
+                [Path(entry) / expanded]
+                if has_ext
+                else [Path(entry) / f"{expanded}{ext}" for ext in exts]
+            )
+            for candidate in candidates:
+                try:
+                    if candidate.is_file():
+                        return os.path.abspath(str(candidate))
+                except OSError:
+                    continue
+        return None
+
+    found = shutil.which(expanded, path=path_env)
+    return os.path.abspath(found) if found else None
+
+
+def terminate_process_tree(process):
+    """Terminate the child process tree and wait up to a bounded 10 seconds."""
+    if os.name == "nt":
+        taskkill = windows_system32_tool("taskkill.exe")
+        if taskkill:
+            try:
+                subprocess.run(
+                    [taskkill, "/pid", str(process.pid), "/t", "/f"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    check=False,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                process.kill()
+            except OSError:
+                pass
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+class _SignalTerminated(BaseException):
+    def __init__(self, signum):
+        super().__init__(f"terminated by signal {signum}")
+        self.signum = signum
+
+
 def check_provider(pi, provider, agent_dir, timeout):
     env = os.environ.copy()
     env["PI_CODING_AGENT_DIR"] = str(agent_dir)
@@ -60,52 +146,38 @@ def check_provider(pi, provider, agent_dir, timeout):
         # paths through env once so literal %, !, &, and spaces stay literal.
         env["_PI_REFRESH_AUTH_CLI"] = pi
         env["_PI_REFRESH_AUTH_PROVIDER"] = provider
-        cmd = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
+        cmd = windows_system32_tool("cmd.exe", env)
+        if not cmd:
+            raise FileNotFoundError("SystemRoot is not set; cannot locate cmd.exe")
         command = (
             f'"{cmd}" /d /v:off /s /c '
             '""%_PI_REFRESH_AUTH_CLI%" auth check --provider "%_PI_REFRESH_AUTH_PROVIDER%" --json"'
         )
 
     # A temporary file avoids pipe-buffer deadlocks and keeps CLI output private.
-    with tempfile.TemporaryFile() as output, subprocess.Popen(
-        command,
-        env=env,
-        cwd=agent_dir,
-        stdin=subprocess.DEVNULL,
-        stdout=output,
-        stderr=subprocess.DEVNULL,
-        start_new_session=os.name != "nt",
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-    ) as process:
+    # Avoid Popen's context manager so a stuck child never blocks indefinitely on __exit__.
+    with tempfile.TemporaryFile() as output:
+        process = subprocess.Popen(
+            command,
+            env=env,
+            cwd=agent_dir,
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.DEVNULL,
+            start_new_session=os.name != "nt",
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
         try:
             code = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             # Kill the tree too: pi.cmd starts Node, and killing only cmd.exe
             # would leave its child running after the script releases its lock.
-            if os.name == "nt":
-                try:
-                    subprocess.run(
-                        [str(Path(os.environ["SystemRoot"]) / "System32" / "taskkill.exe"),
-                         "/pid", str(process.pid), "/t", "/f"],
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=10,
-                        check=False,
-                        creationflags=subprocess.CREATE_NO_WINDOW,
-                    )
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-                if process.poll() is None:
-                    process.kill()
-            else:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            process.wait()
+            terminate_process_tree(process)
             logging.error("%s: timed out after %s seconds", provider, timeout)
             return False
+        except BaseException:
+            terminate_process_tree(process)
+            raise
         output.seek(0)
         payload = output.read(65_537)
 
@@ -155,6 +227,15 @@ def main(argv=None):
     )
     agent_dir = Path(args.agent_dir).expanduser().resolve()
     auth_path = agent_dir / "auth.json"
+    previous_sigterm = None
+    if hasattr(signal, "SIGTERM"):
+        try:
+            def _handle_sigterm(signum, _frame):
+                raise _SignalTerminated(signum)
+            previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        except (ValueError, OSError):
+            previous_sigterm = None
+
     try:
         with refresh_lock(agent_dir / "auth-refresh.lock") as acquired:
             if not acquired:
@@ -177,11 +258,10 @@ def main(argv=None):
             if not providers:
                 logging.info("No stored OAuth providers")
                 return 0
-            pi = shutil.which(os.path.expanduser(args.pi))
+            pi = resolve_pi_executable(args.pi)
             if pi is None:
                 logging.error("Pi executable not found; set --pi to its absolute path")
                 return 1
-            pi = os.path.abspath(pi)
             success = True
             for provider in providers:
                 # No shell metacharacters, whitespace, or flags from auth.json.
@@ -196,9 +276,19 @@ def main(argv=None):
                     logging.error("%s: cannot launch Pi (%s)", provider, type(error).__name__)
                     success = False
             return 0 if success else 1
+    except KeyboardInterrupt:
+        return 130
+    except _SignalTerminated as error:
+        return 128 + error.signum
     except OSError as error:
         logging.error("Cannot access refresh lock in %s (%s)", agent_dir, type(error).__name__)
         return 1
+    finally:
+        if previous_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+            except (ValueError, OSError):
+                pass
 
 
 if __name__ == "__main__":

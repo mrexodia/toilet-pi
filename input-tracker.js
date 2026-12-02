@@ -1,15 +1,24 @@
 // Pi's fire-and-forget sendUserMessage API has no input IDs or acceptance result.
 // A visible correlation marker survives queue reordering; never guess by FIFO/text.
+const INPUT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+const ALLOWED_MODES = new Set(["prompt", "steer", "followUp"]);
+
 export function createInputTracker({ pi, getContext, configuring, emit }) {
   const records = new Map();
   const active = new Set();
   let lastStopReason;
   const marker = id => `[toilet-pi input ${id}]`;
   function inputIdFor(message) {
-    if (message.role !== "user") return null;
-    const text = typeof message.content === "string" ? message.content :
-      (message.content || []).filter(p => p.type === "text").map(p => p.text).join("\n");
-    const id = text.match(/^\[toilet-pi input ([a-zA-Z0-9_-]+)\]\n/)?.[1];
+    if (!message || message.role !== "user") return null;
+    const text = typeof message.content === "string"
+      ? message.content
+      : Array.isArray(message.content)
+        ? message.content
+            .filter(p => p?.type === "text" && typeof p.text === "string")
+            .map(p => p.text)
+            .join("\n")
+        : "";
+    const id = text.match(/^\[toilet-pi input ([a-zA-Z0-9_-]{1,128})\]\n/)?.[1];
     return id && records.has(id) ? id : null;
   }
   function publish(id, state) {
@@ -22,6 +31,15 @@ export function createInputTracker({ pi, getContext, configuring, emit }) {
     inputIdFor,
     pending: () => [...records.values()].some(r => ["submitted", "running"].includes(r.state)),
     dispatch(command) {
+      if (typeof command?.inputId !== "string" || !INPUT_ID_PATTERN.test(command.inputId)) {
+        throw new Error("Invalid inputId");
+      }
+      if (!ALLOWED_MODES.has(command?.mode)) {
+        throw new Error("Invalid input mode");
+      }
+      if (typeof command?.text !== "string") {
+        throw new Error("Invalid input text");
+      }
       const ctx = getContext();
       if (!ctx || ctx.sessionManager.getSessionId() !== command.sessionGuid) return;
       if (records.has(command.inputId)) return; // defense in depth; broker owns idempotency
@@ -49,7 +67,7 @@ export function createInputTracker({ pi, getContext, configuring, emit }) {
       publish(id, "running");
     },
     messageEnd(message) {
-      if (message.role === "assistant" && active.size) lastStopReason = message.stopReason;
+      if (message?.role === "assistant" && active.size) lastStopReason = message.stopReason;
     },
     settled() {
       const ctx = getContext();
@@ -58,6 +76,16 @@ export function createInputTracker({ pi, getContext, configuring, emit }) {
       active.clear();
       // Dropped/transformed/handled inputs are NOT proof of execution.
       for (const [id, r] of records) if (r.state === "submitted") publish(id, "unknown");
+    },
+    reconcileWithoutSettlement() {
+      const ctx = getContext();
+      if (!ctx?.isIdle() || ctx.hasPendingMessages()) return;
+      for (const id of active) publish(id, "unknown");
+      active.clear();
+      lastStopReason = undefined;
+      for (const [id, r] of records) {
+        if (r.state === "submitted" || r.state === "running") publish(id, "unknown");
+      }
     },
     invalidate() {
       for (const [id, r] of records) if (["submitted", "running"].includes(r.state)) publish(id, "unknown");

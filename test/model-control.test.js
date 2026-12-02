@@ -122,3 +122,63 @@ test("runtime refusal or clamping never reports successful requested configurati
   f.pi.setThinkingLevel = () => {};
   assert.equal((await f.request("configure", { thinkingLevel: "high" })).error.code, "configuration_changed");
 });
+
+test("isolates unknown thinking levels on unrelated models during get_models and configure", async () => {
+  const f = fixture();
+  f.models.push(
+    { provider: "test", id: "weird", name: "Weird", levels: ["off", "ultra-future"] },
+    { provider: "test", id: "broken", name: "Broken", levels: ["totally-invalid"] },
+  );
+  const catalog = await f.request("get_models");
+  assert.equal(catalog.success, true);
+  assert.deepEqual(
+    catalog.data.models.map((m) => [m.id, m.thinkingLevels]),
+    [
+      ["small", ["off"]],
+      ["large", ["off", "high", "max"]],
+      ["weird", ["off"]],
+    ],
+  );
+  // Configure targeting a valid model succeeds even when another model has invalid levels.
+  let asyncThinkingResolved = false;
+  f.pi.setThinkingLevel = async (value) => {
+    await new Promise((resolve) => setImmediate(resolve));
+    asyncThinkingResolved = true;
+    f.calls.push(["thinking", value]);
+    f.pi.getThinkingLevel = () => value;
+  };
+  const configured = await f.request("configure", { provider: "test", modelId: "large", thinkingLevel: "high" });
+  assert.equal(configured.success, true);
+  assert.equal(asyncThinkingResolved, true);
+  assert.deepEqual(configured.data.configuration, { provider: "test", modelId: "large", thinkingLevel: "high" });
+});
+
+test("get_models fails with busy if a concurrent configure begins during enumeration", async () => {
+  const f = fixture();
+  let releaseGetModels;
+  let releaseSetModel;
+  let calls = 0;
+  f.ctx.modelRegistry.getAvailable = async () => {
+    calls += 1;
+    if (calls === 1) {
+      await new Promise((resolve) => { releaseGetModels = resolve; });
+    }
+    return f.models;
+  };
+  const originalSetModel = f.pi.setModel;
+  f.pi.setModel = async (model) => {
+    await new Promise((resolve) => { releaseSetModel = resolve; });
+    return originalSetModel(model);
+  };
+  const pendingModels = f.request("get_models");
+  await new Promise((resolve) => setImmediate(resolve));
+  const pendingConfigure = f.request("configure", { provider: "test", modelId: "large", thinkingLevel: "high" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.controller.isConfiguring(), true);
+  releaseGetModels();
+  const modelsResponse = await pendingModels;
+  assert.equal(modelsResponse.success, false);
+  assert.equal(modelsResponse.error.code, "busy");
+  releaseSetModel();
+  assert.equal((await pendingConfigure).success, true);
+});

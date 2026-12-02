@@ -49,13 +49,14 @@ export function hasMatchingToken(expectedToken: string, candidateToken: string |
   const expected = encoder.encode(String(expectedToken || ''))
   const candidate = encoder.encode(String(candidateToken || ''))
 
-  if (expected.length === 0 || expected.length !== candidate.length) {
+  if (expected.length === 0) {
     return false
   }
 
-  let diff = 0
+  const compareSource = candidate.length > 0 ? candidate : expected
+  let diff = expected.length ^ candidate.length
   for (let i = 0; i < expected.length; i += 1) {
-    diff |= expected[i] ^ candidate[i]
+    diff |= expected[i] ^ compareSource[i % compareSource.length]
   }
 
   return diff === 0
@@ -77,10 +78,11 @@ export async function createAdminSessionToken(
   signingSecret: string,
   options: { expiresInSeconds?: number | null } = {},
 ): Promise<string> {
+  const now = getUnixTimeNow()
   return signToken(signingSecret, {
     kind: 'admin-session',
-    iat: getUnixTimeNow(),
-    exp: normalizeExpiry(options.expiresInSeconds),
+    iat: now,
+    exp: normalizeExpiry(options.expiresInSeconds, now),
   })
 }
 
@@ -89,11 +91,12 @@ export async function createMachineToken(
   machineId: string,
   options: { expiresInSeconds?: number | null } = {},
 ): Promise<string> {
+  const now = getUnixTimeNow()
   return signToken(signingSecret, {
     kind: 'machine',
     machineId,
-    iat: getUnixTimeNow(),
-    exp: normalizeExpiry(options.expiresInSeconds),
+    iat: now,
+    exp: normalizeExpiry(options.expiresInSeconds, now),
   })
 }
 
@@ -111,8 +114,9 @@ export function validateOrchestratorGrant(value: unknown): value is {
 
 export async function createOrchestratorToken(signingSecret: string, grant: unknown): Promise<string> {
   if (!validateOrchestratorGrant(grant)) throw new Error('Invalid orchestrator grant')
+  const now = getUnixTimeNow()
   return signToken(signingSecret, { kind: 'orchestrator', sub: grant.subject, jti: crypto.randomUUID(),
-    iat: getUnixTimeNow(), exp: getUnixTimeNow() + grant.expiresInSeconds, scopes: [...new Set(grant.scopes)],
+    iat: now, exp: now + grant.expiresInSeconds, scopes: [...new Set(grant.scopes)],
     ...(grant.hostIds ? { hostIds: grant.hostIds } : {}), ...(grant.sessionIds ? { sessionIds: grant.sessionIds } : {}) })
 }
 
@@ -212,6 +216,9 @@ export function clearCookie(name: string, options: CookieOptions = {}): string {
 }
 
 export async function signToken(signingSecret: string, claims: SignedTokenClaims): Promise<string> {
+  if (!String(signingSecret || '')) {
+    throw new Error('Signing secret must be non-empty')
+  }
   const header = {
     alg: 'HS256',
     typ: 'JWT',
@@ -228,6 +235,7 @@ export async function verifySignedToken(
   signingSecret: string,
   token: string,
 ): Promise<SignedTokenClaims | null> {
+  if (!String(signingSecret || '')) return null
   const normalized = String(token || '').trim()
   if (!normalized || normalized.length > 32768) return null
 
@@ -291,11 +299,14 @@ export async function verifySignedToken(
   return null
 }
 
-function normalizeExpiry(expiresInSeconds: number | null | undefined): number | undefined {
+function normalizeExpiry(
+  expiresInSeconds: number | null | undefined,
+  now = getUnixTimeNow(),
+): number | undefined {
   if (typeof expiresInSeconds !== 'number' || !Number.isFinite(expiresInSeconds)) {
     return undefined
   }
-  return getUnixTimeNow() + Math.max(1, Math.floor(expiresInSeconds))
+  return now + Math.max(1, Math.floor(expiresInSeconds))
 }
 
 function getUnixTimeNow(): number {
@@ -304,15 +315,23 @@ function getUnixTimeNow(): number {
 
 async function getHmacKey(signingSecret: string): Promise<CryptoKey> {
   const cacheKey = String(signingSecret || '')
+  if (!cacheKey) {
+    throw new Error('Signing secret must be non-empty')
+  }
   let keyPromise = hmacKeys.get(cacheKey)
   if (!keyPromise) {
-    keyPromise = globalThis.crypto.subtle.importKey(
-      'raw',
-      encoder.encode(cacheKey),
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['sign', 'verify'],
-    )
+    keyPromise = globalThis.crypto.subtle
+      .importKey(
+        'raw',
+        encoder.encode(cacheKey),
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['sign', 'verify'],
+      )
+      .catch((error) => {
+        hmacKeys.delete(cacheKey)
+        throw error
+      })
     hmacKeys.set(cacheKey, keyPromise)
   }
   return keyPromise

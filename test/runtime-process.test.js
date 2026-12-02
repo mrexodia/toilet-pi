@@ -48,7 +48,14 @@ test(
         ...process.env,
         [pathKey]: `${root}${path.delimiter}${process.env[pathKey] || ""}`,
       };
-      const expectedArgs = ["--label", "hello world", "amp&ersand"];
+      const expectedArgs = [
+        "--label",
+        "hello world",
+        "amp&ersand",
+        "%PATH%",
+        "!USERNAME!",
+        'quote"value',
+      ];
 
       for (const runtime of ["pi", "omp"]) {
         const result = await collectChild(
@@ -61,8 +68,31 @@ test(
         assert.equal(result.signal, null);
         assert.deepEqual(JSON.parse(result.stdout), expectedArgs);
       }
+
+      // Custom non-node .cmd shim falls back to safe cmd.exe env indirection without %VAR% expansion.
+      const customCmd = path.join(root, "custom-shim.cmd");
+      await writeFile(
+        customCmd,
+        `@ECHO off\r\nSET CUSTOM_FLAG=1\r\n"${process.execPath}" "%~dp0\\shim-target.js" %*\r\n`,
+      );
+      const customArgs = ["--label", "hello world", "amp&ersand", "%PATH%", "!USERNAME!"];
+      const customResult = await collectChild(
+        spawnRuntimeCommand(customCmd, customArgs, {
+          env,
+          windowsHide: true,
+        }),
+      );
+      assert.equal(customResult.code, 0, customResult.stderr);
+      assert.deepEqual(JSON.parse(customResult.stdout), customArgs);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   },
 );
+
+test("rejects CR, LF, and NUL in runtime command and arguments", () => {
+  for (const bad of ["bad\rarg", "bad\narg", "bad\0arg"]) {
+    assert.throws(() => spawnRuntimeCommand(process.execPath, [bad]), /Invalid runtime arguments/);
+    assert.throws(() => spawnRuntimeCommand(bad, []), /Invalid runtime command/);
+  }
+});

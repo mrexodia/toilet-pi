@@ -15,9 +15,8 @@ import {
 	type Harness,
 	ProviderDoc,
 	type TaskRuntime,
-	type Tx,
 } from "@earendil-works/pi-durable";
-import { ChatDoc, type ChatState, MessageDoc, NodeDoc } from "./docs.ts";
+import { ChatDoc, type ChatState, MessageDoc, type MessageState, NodeDoc } from "./docs.ts";
 import {
 	appendMessages,
 	before,
@@ -62,7 +61,7 @@ export async function index(harness: Harness, root: Conversation, context: Conte
 					}
 				}
 			}
-			appendMessages(chat, n);
+			if (n > 0) appendMessages(chat, n);
 			chat.indexed = page.items[page.items.length - 1]!.id;
 			return { added: n, more: page.next !== undefined };
 		}, context);
@@ -72,34 +71,6 @@ export async function index(harness: Harness, root: Conversation, context: Conte
 }
 
 // ---------------------------------------------------------------- the pump
-
-/** What a compaction of p compresses: the message, or its two halves joined; undefined when not ready. */
-async function sourceOf(tx: Tx, conversationId: ConversationId, p: Part): Promise<string | undefined> {
-	const [l, i] = p;
-	if (l === 0) {
-		const record = await tx.doc(MessageDoc, conversationId, String(i), {
-			entry: 0,
-			block: 0,
-			page: 0,
-			kind: "user",
-			size: 0,
-			date: 0,
-			more: false,
-		});
-		if (record.entry === 0) return undefined;
-		const entry = await tx.entry(record.entry as EntryId);
-		if (entry === undefined) return undefined;
-		const text = pageText(entry, record);
-		return text === undefined ? undefined : show(record.kind, text);
-	}
-	const texts: string[] = [];
-	for (const half of halves(p)) {
-		const node = await tx.doc(NodeDoc, conversationId, key(half), { text: "", size: 0 });
-		if (node.text === "") return undefined;
-		texts.push(node.text);
-	}
-	return mergeSource(texts[0]!, texts[1]!);
-}
 
 /** A failed call is retried only after new transcript entries or a change to the effective model/thinking level. */
 function retryKey(chat: ChatState, agent: Agent): string {
@@ -127,11 +98,35 @@ export async function pump(harness: Harness, root: Conversation, context: Contex
 		const retry = retryKey(chat, agent);
 		const picked = candidates(chat).filter((p) => chat.failed?.[key(p)] !== retry).slice(0, 64);
 		if (picked.length === 0) return;
+		// Read existing MessageDoc/NodeDoc snapshots before entering commit so missing docs are never seeded.
+		const leafRecords = new Map<string, MessageState>();
+		const mergeSources = new Map<string, string>();
+		for (const p of picked) {
+			const [l, i] = p;
+			if (l === 0) {
+				const record = await harness.snapshot(MessageDoc, root.id, String(i), context);
+				if (record !== undefined && record.entry !== 0) leafRecords.set(key(p), record);
+			} else {
+				const texts: string[] = [];
+				let ok = true;
+				for (const half of halves(p)) {
+					const node = await harness.snapshot(NodeDoc, root.id, key(half), context);
+					if (node === undefined || node.text === "") {
+						ok = false;
+						break;
+					}
+					texts.push(node.text);
+				}
+				if (ok) mergeSources.set(key(p), mergeSource(texts[0]!, texts[1]!));
+			}
+		}
 		const stored = await root.commit(async (tx) => {
-			const sources = new Map<string, string>();
-			for (const p of picked) {
-				const source = await sourceOf(tx, root.id, p);
-				if (source !== undefined) sources.set(key(p), source);
+			const sources = new Map<string, string>(mergeSources);
+			for (const [k, record] of leafRecords) {
+				const entry = await tx.entry(record.entry as EntryId);
+				if (entry === undefined) continue;
+				const text = pageText(entry, record);
+				if (text !== undefined) sources.set(k, show(record.kind, text));
 			}
 			const live = await tx.doc(ChatDoc, root.id);
 			let stored = 0;
@@ -240,7 +235,8 @@ async function compact(
 	const reasoning = chat.compactor?.thinkingLevel ?? agent.thinkingLevel;
 	const sessionId = (await runtime.snapshot(ProviderDoc, conversationId, context))?.sessionId;
 	const system = await systemMessage(agent, conversationId, runtime, runtime.now(), context);
-	const base: Message[] = [system, user(`${view}${taskOf(p)}${source}\n</input>`, runtime.now())];
+	const safeSource = source.replace(/<\/input>/gi, "<\\/input>");
+	const base: Message[] = [system, user(`${view}${taskOf(p)}${safeSource}\n</input>`, runtime.now())];
 	let messages = base;
 	const found: string[] = [];
 	let usage: AiUsage | undefined;
@@ -268,7 +264,10 @@ async function compact(
 			messages = [...base, user("You called a tool. Call no tools: output only the line, for the same <input>.", runtime.now())];
 			continue;
 		}
-		if (text === "") break;
+		if (text === "") {
+			messages = [...base, user("Your reply was empty. Output only the summary line, for the same <input>.", runtime.now())];
+			continue;
+		}
 		found.push(text);
 		if (nbytes(text) <= NODE) break;
 		// Retry the original input with one bounded note, never prior answers, thoughts or tool calls.

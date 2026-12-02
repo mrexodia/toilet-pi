@@ -6,7 +6,7 @@ import { createAuthStore, resolveCredentials, promptLogin } from "./auth.js";
 export const HELP = `Usage: toilet-pi [--server URL] [--timeout SECONDS] COMMAND
 
   login [URL]                        Prompt for admin token and save a server-bound login
-  logout                             Remove the saved CLI login (local only)
+  logout [--server URL]              Remove the saved CLI login (local only)
   hosts                              List connected hosts and their IDs
   sessions [--host HOST]              List sessions (full IDs; unique prefixes accepted)
   status SESSION [--input ID]         Show mirrored state or reconcile an input
@@ -40,7 +40,11 @@ Tracked input includes a visible correlation marker in the user message.
 `;
 
 export function compact(value) {
-  return stripVTControlCharacters(String(value ?? "-")).replace(/[\x00-\x1f\x7f-\x9f]/g, " ").replace(/\s+/g, " ").trim();
+  return stripVTControlCharacters(String(value ?? "-"))
+    .replace(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, "")
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function usage(message) {
@@ -48,7 +52,7 @@ function usage(message) {
 }
 
 export function resolveSession(hosts, reference) {
-  const sessions = hosts.flatMap(host => host.sessions.map(session => ({ ...session, host })));
+  const sessions = hosts.flatMap(host => (Array.isArray(host.sessions) ? host.sessions : []).map(session => ({ ...session, host })));
   const exact = sessions.filter(session => session.sessionGuid === reference);
   const matches = exact.length ? exact : sessions.filter(session => session.sessionGuid.startsWith(reference));
   if (!matches.length) throw new Error(`Unknown session: ${compact(reference)}`);
@@ -71,16 +75,44 @@ function renderConfiguration(configuration) {
   return `${compact(configuration.provider)}/${compact(configuration.modelId)} thinking=${compact(configuration.thinkingLevel)}`;
 }
 
-async function stdinText() {
-  if (process.stdin.isTTY) throw usage("--stdin requires piped input");
-  const chunks = [];
-  let bytes = 0;
-  for await (const chunk of process.stdin) {
-    bytes += Buffer.byteLength(chunk);
-    if (bytes > 50 * 1024) throw usage("Input exceeds 50 KiB");
-    chunks.push(Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks).toString("utf8");
+export async function stdinText(timeoutMs = 20000, input = process.stdin) {
+  if (input.isTTY) throw usage("--stdin requires piped input");
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let bytes = 0;
+    let settled = false;
+    const finish = (error, text) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      input.removeListener("data", onData);
+      input.removeListener("end", onEnd);
+      input.removeListener("error", onError);
+      if (error) {
+        input.pause?.();
+        reject(error);
+      } else {
+        resolve(text);
+      }
+    };
+    const onData = chunk => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buf.length;
+      if (bytes > 50 * 1024) {
+        finish(usage("Input exceeds 50 KiB"));
+        return;
+      }
+      chunks.push(buf);
+    };
+    const onEnd = () => finish(null, Buffer.concat(chunks).toString("utf8"));
+    const onError = () => finish(new Error("Failed to read stdin"));
+    const timer = setTimeout(() => finish(new Error("Timed out reading --stdin")), timeoutMs);
+    timer.unref?.();
+    input.on("data", onData);
+    input.once("end", onEnd);
+    input.once("error", onError);
+    input.resume?.();
+  });
 }
 
 export async function runCli(argv, {
@@ -130,15 +162,15 @@ export async function runCli(argv, {
     const last = values.last === undefined ? 100 : Number(values.last);
     if (!Number.isInteger(last) || last < 1 || last > 1000) throw usage("--last must be an integer from 1 to 1000");
     if (values.since !== undefined && (!values.since.trim() || values.since.length > 128)) throw usage("Invalid cursor");
+    const timeoutSeconds = values.timeout === undefined ? 20 : Number(values.timeout);
+    if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0 || timeoutSeconds > 3600) throw usage("--timeout must be between 0 and 3600 seconds (exclusive of 0)");
     let inputText;
     if (command === "send") {
       if (values.stdin ? argument !== undefined : !argument) throw usage("send requires either TEXT or --stdin");
-      inputText = values.stdin ? await readStdin() : argument;
+      inputText = values.stdin ? await readStdin(timeoutSeconds * 1000) : argument;
       if (!inputText.trim() || Buffer.byteLength(inputText) > 50 * 1024) throw usage("Input must contain text and be at most 50 KiB");
     }
     if (values.thinking !== undefined && (command !== "model" || !argument)) throw usage("--thinking requires model SESSION PROVIDER/MODEL");
-    const timeoutSeconds = values.timeout === undefined ? 20 : Number(values.timeout);
-    if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0 || timeoutSeconds > 3600) throw usage("--timeout must be between 0 and 3600 seconds (exclusive of 0)");
     const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
     const level = command === "thinking" ? argument : values.thinking;
     if (level !== undefined && !levels.includes(level)) throw usage(`Invalid thinking level: ${compact(level)}`);
@@ -172,18 +204,21 @@ export async function runCli(argv, {
     const credentials = await resolveCredentials({ serverUrl: values.server || env.TOILET_PI_CLI_SERVER,
       token: env.TOILET_PI_ADMIN_TOKEN, orchestratorToken: env.TOILET_PI_ORCHESTRATOR_TOKEN }, store);
     secrets.push(credentials.sessionCookie, credentials.sessionCookie?.slice("toilet-pi-admin=".length));
-    client = createClient({ ...credentials, timeoutMs: timeoutSeconds * 1000 });
+    client = createClient({ ...credentials, timeoutMs: timeoutSeconds * 1000, onSecret: secret => secrets.push(secret) });
     await client.connect();
-    const hosts = client.overview.hosts;
+    const hosts = Array.isArray(client.overview?.hosts) ? client.overview.hosts : [];
     if (command === "hosts") {
       if (!hosts.length) line("No hosts");
-      for (const host of hosts) line(`${compact(host.hostId)}  ${compact(host.hostname)}  ${host.connected ? "connected" : host.canLaunch ? "runner-launch" : "offline"}  sessions=${host.sessions.length}`);
+      for (const host of hosts) {
+        const sessionCount = Array.isArray(host.sessions) ? host.sessions.length : 0;
+        line(`${compact(host.hostId)}  ${compact(host.hostname)}  ${host.connected ? "connected" : host.canLaunch ? "runner-launch" : "offline"}  sessions=${sessionCount}`);
+      }
       return 0;
     }
     if (command === "sessions") {
       const selected = values.host ? [resolveHost(hosts, values.host)] : hosts;
       let count = 0;
-      for (const host of selected) for (const session of host.sessions) {
+      for (const host of selected) for (const session of (Array.isArray(host.sessions) ? host.sessions : [])) {
         count++;
         line(`${compact(session.sessionGuid)}  ${compact(host.hostname)}  ${state(session)}  ${compact(session.sessionName || session.cwd)}`);
       }
@@ -199,7 +234,7 @@ export async function runCli(argv, {
     // Full IDs can reconcile a ledger entry even after its runner/session has
     // disappeared from discovery. Unknown prefixes are never guessed.
     const reconciling = command === "wait" || (command === "status" && values.input);
-    const listed = hosts.some(h => h.sessions.some(s => s.sessionGuid.startsWith(reference)));
+    const listed = hosts.some(h => (Array.isArray(h.sessions) ? h.sessions : []).some(s => s.sessionGuid.startsWith(reference)));
     const session = reconciling && !listed ? { sessionGuid: reference } : resolveSession(hosts, reference);
     const id = session.sessionGuid;
     const renderInput = input => {
@@ -228,21 +263,34 @@ export async function runCli(argv, {
     }
     if (command === "history") {
       const { history } = await client.control("history", { sessionGuid: id, last, ...(values.since ? { since: values.since } : {}) });
-      line(`Source: ${compact(history.source)} sanitized=true complete=${history.complete} truncated=${history.truncated} leaf=${compact(history.leafId)}`);
-      for (const m of history.messages) line(`${compact(m.entryId)} ${compact(m.role)}: ${compact(m.text)}`);
-      line(`Cursor: ${compact(history.nextCursor)} more=${history.hasMore}`);
+      line(`Source: ${compact(history.source)} sanitized=true complete=${Boolean(history.complete)} truncated=${Boolean(history.truncated)} leaf=${compact(history.leafId)}`);
+      for (const m of (Array.isArray(history.messages) ? history.messages : [])) line(`${compact(m.entryId)} ${compact(m.role)}: ${compact(m.text)}`);
+      line(`Cursor: ${compact(history.nextCursor)} more=${Boolean(history.hasMore)}`);
       return 0;
     }
     if (command === "watch") {
       line(`Watching ${compact(id)} for ${timeoutSeconds}s (no replay)`);
       let bytes = 0;
+      let truncated = false;
+      const controller = new AbortController();
       await client.watch(id, event => {
-        const text = event.type === "message" ? `${compact(event.message.role)}: ${compact(event.message.text)}` :
-          event.type === "input_status" ? `input ${compact(event.input.inputId)} ${compact(event.input.state)}` : compact(event.type);
-        if (bytes > 1024 * 1024) return;
-        bytes += Buffer.byteLength(text);
-        line(bytes > 1024 * 1024 ? "[watch output truncated at 1 MiB]" : text);
-      });
+        if (truncated) return false;
+        const text = event?.type === "message" && event.message
+          ? `${compact(event.message.role)}: ${compact(event.message.text)}`
+          : event?.type === "input_status" && event.input
+            ? `input ${compact(event.input.inputId)} ${compact(event.input.state)}`
+            : compact(event?.type);
+        const lineBytes = Buffer.byteLength(text) + 1;
+        if (bytes + lineBytes > 1024 * 1024) {
+          truncated = true;
+          line("[watch output truncated at 1 MiB]");
+          controller.abort();
+          return false;
+        }
+        bytes += lineBytes;
+        line(text);
+        return true;
+      }, { signal: controller.signal });
       return 0;
     }
     if (command === "status") {
@@ -251,14 +299,14 @@ export async function runCli(argv, {
       line(`Name: ${compact(snapshot.sessionName)}`);
       line(`Cwd: ${compact(snapshot.cwd)}`);
       line(`Model: ${snapshot.configuration ? renderConfiguration(snapshot.configuration) : compact(snapshot.model) + " (thinking unknown)"}`);
-      line(`Queued: ${snapshot.queuedInputs.length}`);
+      line(`Queued: ${Array.isArray(snapshot.queuedInputs) ? snapshot.queuedInputs.length : 0}`);
       line("Source: mirrored status (not a fresh runtime query)");
       return 0;
     }
     if (command === "models") {
       const data = await client.request(id, "get_models");
-      const models = data.models.filter(model => !argument || `${model.provider}/${model.id} ${model.name}`.toLowerCase().includes(argument.toLowerCase()));
-      for (const model of models) line(`${compact(model.provider)}/${compact(model.id)}  ${model.thinkingLevels.map(compact).join(" ")}`);
+      const models = (Array.isArray(data.models) ? data.models : []).filter(model => !argument || `${model.provider}/${model.id} ${model.name}`.toLowerCase().includes(argument.toLowerCase()));
+      for (const model of models) line(`${compact(model.provider)}/${compact(model.id)}  ${(Array.isArray(model.thinkingLevels) ? model.thinkingLevels : []).map(compact).join(" ")}`);
       if (!models.length) line("No matching models");
       line(`Current: ${renderConfiguration(data.configuration)}`);
       return 0;
@@ -271,7 +319,9 @@ export async function runCli(argv, {
     // Generic auth/transport diagnostics plus explicit secret redaction protect
     // against a server error reflecting a credential into its message.
     let message = String(error.message || "Command failed");
-    for (const secret of secrets.flatMap(value => [value, value?.trim()])) if (secret) message = message.split(secret).join("[REDACTED]");
+    const uniqueSecrets = [...new Set(secrets.flatMap(value => [value, value?.trim()]).filter(Boolean))]
+      .sort((a, b) => b.length - a.length);
+    for (const secret of uniqueSecrets) message = message.split(secret).join("[REDACTED]");
     err(`error: ${compact(message)}\n`);
     return error.exitCode || 1;
   } finally {

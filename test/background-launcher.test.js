@@ -109,16 +109,40 @@ test("detects the actual runner package or bundled executable, not DEFAULT_RUNTI
   } finally { await rm(cwd, { recursive: true, force: true }); }
 });
 
-test("rejects missing/relative/non-directory paths and resumes without starting a process", async () => {
+test("rejects missing/relative/non-directory/UNC paths and resumes without starting a process", async () => {
   const cwd = await mkdtemp(path.join(tmpdir(), "toilet-launch-"));
   const file = path.join(cwd, "file"); await writeFile(file, "data");
   try {
     const f = fixture(cwd);
-    for (const [i, value] of [undefined, "relative", path.join(cwd, "absent"), file, "x\0y"].entries()) {
+    for (const [i, value] of [
+      undefined,
+      "relative",
+      path.join(cwd, "absent"),
+      file,
+      "x\0y",
+      "\\\\server\\share",
+      "\\\\?\\C:\\Windows",
+      "//server/share",
+    ].entries()) {
       await assert.rejects(f.launcher.start({ requestId: String(i), cwd: value, createNew: true }));
     }
     await assert.rejects(f.launcher.start({ requestId: "resume", cwd, createNew: false }), /requires a supervisor/);
     assert.equal(f.spawned.length, 0);
+  } finally { await rm(cwd, { recursive: true, force: true }); }
+});
+
+test("deduplicates requests using the normalized runtime", async () => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "toilet-norm-"));
+  try {
+    const f = fixture(cwd, "started", 100, { runtime: "pi" });
+    const first = await f.launcher.start({ requestId: "norm", createNew: true, cwd });
+    const second = await f.launcher.start({ requestId: "norm", createNew: true, cwd, runtime: "pi" });
+    assert.deepEqual(second, first);
+    assert.equal(f.spawned.length, 1);
+    await assert.rejects(
+      f.launcher.start({ requestId: "norm", createNew: true, cwd, runtime: "omp" }),
+      /different work/,
+    );
   } finally { await rm(cwd, { recursive: true, force: true }); }
 });
 
@@ -148,12 +172,21 @@ test("bounds concurrent startup work without evicting deduplication entries", as
 test("a full ledger fails closed instead of evicting potentially executed launches", async () => {
   const cwd = await mkdtemp(path.join(tmpdir(), "toilet-launch-"));
   try {
-    const f = fixture(cwd);
+    const f = fixture(cwd, "error");
     const absent = path.join(cwd, "absent");
-    for (let i = 0; i < 256; i++) await assert.rejects(f.launcher.start({ requestId: String(i), createNew: true, cwd: absent }), /directory/);
-    await assert.rejects(f.launcher.start({ requestId: "overflow", createNew: true, cwd }), /ledger is full/);
-    await assert.rejects(f.launcher.start({ requestId: "0", createNew: true, cwd: absent }), /directory/);
+    // Pre-spawn directory check failures must not permanently consume ledger slots.
+    for (let i = 0; i < 300; i++) {
+      await assert.rejects(f.launcher.start({ requestId: `absent-${i}`, createNew: true, cwd: absent }), /directory/);
+    }
     assert.equal(f.spawned.length, 0);
+    // 256 potentially executed launches fill the ledger and fail closed on overflow.
+    for (let i = 0; i < 256; i++) {
+      await assert.rejects(f.launcher.start({ requestId: String(i), createNew: true, cwd }), /Could not start/);
+    }
+    assert.equal(f.spawned.length, 256);
+    await assert.rejects(f.launcher.start({ requestId: "overflow", createNew: true, cwd }), /ledger is full/);
+    await assert.rejects(f.launcher.start({ requestId: "0", createNew: true, cwd }), /Could not start/);
+    assert.equal(f.spawned.length, 256);
   } finally { await rm(cwd, { recursive: true, force: true }); }
 });
 

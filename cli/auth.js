@@ -78,6 +78,9 @@ export function createAuthStore(file = path.join(homedir(), ".pi", "agent", "toi
 
 /** No saved credentials are sent to an explicitly selected different server. */
 export async function resolveCredentials({ serverUrl, token, orchestratorToken }, store) {
+  if (token?.trim() && orchestratorToken?.trim()) {
+    throw Object.assign(new Error("Provide exactly one credential: TOILET_PI_ADMIN_TOKEN or TOILET_PI_ORCHESTRATOR_TOKEN"), { exitCode: 2 });
+  }
   if (token?.trim() || orchestratorToken?.trim()) return { serverUrl, token, orchestratorToken };
   const saved = await store.read();
   if (!saved) throw new Error("Not logged in; run toilet-pi login --server URL (or supply environment credentials)");
@@ -103,7 +106,11 @@ export async function promptLogin(label, { secret = false, input = process.stdin
   return new Promise((resolve, reject) => {
     const wasRaw = !!input.isRaw;
     const wasFlowing = input.readableFlowing === true;
-    let value = "", finished = false;
+    const chars = [];
+    let totalLength = 0;
+    let escState = "normal"; // "normal" | "esc" | "csi" | "ss3"
+    let csiLen = 0;
+    let finished = false;
     const finish = (error) => {
       if (finished) return;
       finished = true;
@@ -112,22 +119,45 @@ export async function promptLogin(label, { secret = false, input = process.stdin
       input.removeListener("error", onError);
       process.removeListener("SIGTERM", onSignal);
       process.removeListener("SIGINT", onSignal);
-      input.setRawMode(wasRaw);
+      try { input.setRawMode?.(wasRaw); } catch {}
       if (!wasFlowing) input.pause();
       output.write("\n");
-      error ? reject(error) : resolve(value.trim());
+      error ? reject(error) : resolve(chars.join("").trim());
     };
     const onEnd = () => finish(new Error("Login cancelled"));
     const onError = () => finish(new Error("Token input failed"));
     const onSignal = () => finish(new Error("Login cancelled"));
     const onData = data => {
       for (const ch of String(data)) {
+        const code = ch.codePointAt(0);
+        if (escState === "esc") {
+          if (ch === "[") { escState = "csi"; csiLen = 0; continue; }
+          if (ch === "O") { escState = "ss3"; continue; }
+          escState = "normal";
+          if (ch !== "\u0003" && ch !== "\u0004" && ch !== "\r" && ch !== "\n") {
+            return finish(new Error("Token contains unsupported control characters"));
+          }
+        } else if (escState === "csi") {
+          if (code >= 0x20 && code <= 0x3f && csiLen < 64) { csiLen++; continue; }
+          escState = "normal";
+          if (code >= 0x40 && code <= 0x7e) continue; // Complete CSI sequence (bracketed paste, arrows, navigation)
+        } else if (escState === "ss3") {
+          escState = "normal";
+          if (code >= 0x40 && code <= 0x7e) continue; // Complete SS3 sequence (application arrows/home/end)
+        }
+        if (ch === "\u001b") { escState = "esc"; continue; }
         if (ch === "\u0003" || ch === "\u0004") return onEnd();
         if (ch === "\r" || ch === "\n") return finish();
-        if (ch === "\b" || ch === "\u007f") value = value.slice(0, -1);
-        else if (ch >= " " && ch <= "~") value += ch;
-        else return finish(new Error("Token contains unsupported control characters"));
-        if (value.length > 32768) return finish(new Error("Token is too long"));
+        if (ch === "\b" || ch === "\u007f") {
+          const popped = chars.pop();
+          if (popped) totalLength -= popped.length;
+        } else if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+          return finish(new Error("Token contains unsupported control characters"));
+        } else {
+          chars.push(ch);
+          totalLength += ch.length;
+        }
+        if (totalLength > 32768) return finish(new Error("Token is too long"));
       }
     };
     output.write(label);

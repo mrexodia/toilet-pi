@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 	<meta charset="UTF-8" />
-	<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+	<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 	<meta name="theme-color" content="#0d1117" />
 	<meta name="mobile-web-app-capable" content="yes" />
 	<meta name="apple-mobile-web-app-capable" content="yes" />
@@ -683,11 +683,18 @@
 			gap: 10px;
 		}
 
-		#messages-content {
+		#messages-content,
+		.messages-history,
+		.messages-live {
 			display: flex;
 			flex-direction: column;
 			gap: 10px;
 			min-width: 0;
+		}
+
+		.messages-history:empty,
+		.messages-live:empty {
+			display: none;
 		}
 
 		.messages-empty {
@@ -1304,7 +1311,7 @@
 		}
 
 		.working-indicator {
-			display: none !important;
+			display: none;
 			width: 14px;
 			height: 14px;
 			border-radius: 50%;
@@ -1804,11 +1811,13 @@
 				<div id="model-picker"></div>
 			</details>
 
-			<div id="notice-bar" class="notice-bar"></div>
+			<div id="notice-bar" class="notice-bar" role="status" aria-live="polite"></div>
 
 			<div id="messages" class="messages-scroller">
 				<div id="messages-content">
-					<div class="messages-empty">Waiting for a server connection…</div>
+					<div id="messages-history" class="messages-history"></div>
+					<div id="messages-live" class="messages-live"></div>
+					<div id="messages-empty-state" class="messages-empty">Waiting for a server connection…</div>
 				</div>
 				<div id="working-placeholder-row" class="message-row working" hidden>
 					<div class="message working">
@@ -1829,6 +1838,6 @@
 
 	<button id="new-session-fab" class="new-session-fab" type="button" aria-label="New Session" title="New Session">+</button>
 
-	<script type="module" src="/app.js"></script>
+	<script type="module" src="./app.js"></script>
 </body>
 </html>

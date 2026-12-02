@@ -14,6 +14,7 @@ declare module "*/background-launcher.js" {
 		getConnectUrl: () => string | undefined | null;
 		hostId: string;
 		extensionPath: string;
+		env?: NodeJS.ProcessEnv;
 		runtime?: "pi" | "omp";
 		getDefaultRuntime?: () => "pi" | "omp";
 	}): { start(message: Record<string, unknown>): Promise<{ pid: number }> };

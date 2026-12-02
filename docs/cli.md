@@ -113,7 +113,7 @@ Inactive discovery, inactive transcript reads, and inactive resume still require
 
 No mutation is automatically retried. Reconnect explicitly, query the **same input ID**, and inspect history before deciding to submit new work. A fresh CLI connection can observe completion that happened before it started waiting.
 
-The broker retains at most 4096 input records for one hour, in memory, hashing rather than retaining prompts in that ledger. Within that retention window, reusing an input ID with the same session/text/mode returns its existing status without dispatch; different work with that ID is rejected. This is **not durable exactly-once delivery**. Broker restart/Cloudflare instance loss, expiry, or missing records mean unknown outcome, not permission to replay. New/resume/abort/configure are correlated but do not have cross-connection idempotency keys.
+The broker retains at most 4096 input records (256 per session) for one hour, in memory, hashing rather than retaining prompts in that ledger. When full, it rejects new inputs instead of forgetting unexpired IDs. Within that retention window, reusing an input ID with the same session/text/mode returns its existing status without dispatch; different work with that ID is rejected. This is **not durable exactly-once delivery**. Broker restart/Cloudflare instance loss, expiry, or missing records mean unknown outcome, not permission to replay. New/resume/abort/configure are correlated but do not have cross-connection idempotency keys.
 
 Runner disconnect/replacement makes unfinished records unknown. They are not silently restored to success from a new owner. Read-only client reconnects do not invalidate input records. Both request channels bound outstanding operations (32/client/channel, 256/channel globally); input hashing is also bounded. Timeouts are not cancellation.
 
@@ -137,7 +137,7 @@ Output includes source, sanitized/completeness/truncation flags, leaf ID, entry 
 
 `complete=true` means the entire supported sanitized transcript fit in this response and the source was not detected as partial—not that all raw fields/entry types were exported. Normal pagination can make `complete=false` without source truncation. `truncated=true` reports source/text loss. Pagination omissions are indicated by the cursor/window and `more` flag.
 
-Bounds: 1..1000 rows/request (default 100), 50 KiB per text, approximately 1 MiB/page. Inactive reads reject files over 64 MiB or 200,000 entries; at most four concurrent supervisor reads. CLI rendering strips terminal controls and folds multiline rows to compact plain text. The older browser mirror/status cache is separately bounded and makes no transcript completeness claim.
+Bounds: 1..1000 rows/request (default 100), 50 KiB per text, 900 KiB per serialized history page. Inactive reads reject files over 64 MiB or 200,000 entries; at most four concurrent supervisor reads. CLI rendering strips terminal controls and folds multiline rows to compact plain text. The older browser mirror/status cache is separately bounded and makes no transcript completeness claim.
 
 ## Scoped orchestrator tokens
 

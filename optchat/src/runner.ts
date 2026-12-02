@@ -6,7 +6,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -45,7 +45,21 @@ type Tracked = {
 	inputId: string;
 	state: string;
 	submissionId?: number;
+	waiting?: boolean;
 };
+
+function liveEnvProxy(getEnv: () => NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	return new Proxy({} as NodeJS.ProcessEnv, {
+		get: (_target, prop) => (typeof prop === "string" ? getEnv()[prop] : undefined),
+		has: (_target, prop) => typeof prop === "string" && prop in getEnv(),
+		ownKeys: () => Reflect.ownKeys(getEnv()),
+		getOwnPropertyDescriptor: (_target, prop) => {
+			if (typeof prop !== "string") return undefined;
+			const env = getEnv();
+			return prop in env ? { enumerable: true, configurable: true, value: env[prop] } : undefined;
+		},
+	});
+}
 
 type SanitizedMessage = Record<string, unknown> & { role: "user" | "assistant" | "toolResult"; text: string };
 
@@ -128,9 +142,14 @@ export class Runner {
 	readonly #createSocket: (url: string) => WebSocket;
 	#launchUrl: string | undefined;
 	readonly #launchEnabled = process.env.TOILET_PI_DISABLE_LAUNCH !== "1";
-	readonly #launcher = createBackgroundLauncher({ getConnectUrl: () => this.#launchUrl, runtime: "pi",
+	readonly #launcher = createBackgroundLauncher({
+		getConnectUrl: () => this.#launchUrl,
+		runtime: "pi",
+		env: liveEnvProxy(() => this.#agent.sanitizedEnv?.() ?? process.env),
 		getDefaultRuntime: () => this.#agent.config?.childRuntime ?? "pi",
-		hostId: process.env.TOILET_PI_HOST_ID || hostname(), extensionPath: fileURLToPath(new URL("../../toilet-pi.ts", import.meta.url)) });
+		hostId: process.env.TOILET_PI_HOST_ID || hostname(),
+		extensionPath: fileURLToPath(new URL("../../toilet-pi.ts", import.meta.url)),
+	});
 	#identity: Identity | undefined;
 	#ws: WebSocket | undefined;
 	#stopped = false;
@@ -141,6 +160,9 @@ export class Runner {
 	#connectedAt = 0;
 	#lastPongAt = 0;
 	#busy = false;
+	#startingTurn: Promise<void> | undefined;
+	#pendingConfig: Promise<void> = Promise.resolve();
+	#pendingConfigError: unknown;
 	readonly #partial = new StreamedMessage();
 	#lastStreamAt = 0;
 	#contextTokens: number | null = null;
@@ -148,6 +170,7 @@ export class Runner {
 	#config: { provider: string | null; modelId: string | null; thinkingLevel: string | null } = { provider: null, modelId: null, thinkingLevel: null };
 	readonly #inputs = new Map<string, Tracked>();
 	readonly #bySubmission = new Map<number, string>();
+	readonly #byEntry = new Map<number, string>();
 	readonly #tools = new Map<string, { toolName: string; args?: unknown; startedAt?: number }>();
 	#events: { stop(): Promise<unknown> } | undefined;
 	#controller: ReturnType<typeof createModelController> | undefined;
@@ -194,26 +217,39 @@ export class Runner {
 			pi: {
 				getThinkingLevel: () => this.#config.thinkingLevel,
 				setModel: async (model: { provider: string; id: string }) => {
-					this.#config = { ...this.#config, provider: model.provider, modelId: model.id };
 					await this.#agent.root.configure({ model: { provider: model.provider, modelId: model.id } }, context);
+					this.#config = { ...this.#config, provider: model.provider, modelId: model.id };
 					await this.#agent.saveConfig({ model: `${model.provider}/${model.id}` }).catch((error) => this.#log(String(error)));
 					return true;
 				},
 				setThinkingLevel: (level: string) => {
+					const previous = this.#config.thinkingLevel;
 					this.#config = { ...this.#config, thinkingLevel: level };
-					void this.#agent.root
-						.configure({ thinkingLevel: level as never }, context)
-						.then(() => this.#agent.saveConfig({ thinking: level }))
-						.catch((error) => this.#log(String(error)));
+					this.#pendingConfigError = undefined;
+					this.#pendingConfig = this.#pendingConfig.then(async () => {
+						try {
+							await this.#agent.root.configure({ thinkingLevel: level as never }, context);
+							await this.#agent.saveConfig({ thinking: level }).catch((error) => this.#log(String(error)));
+						} catch (error) {
+							this.#config = { ...this.#config, thinkingLevel: previous };
+							this.#pendingConfigError = error;
+							this.#log(String(error));
+						}
+					});
 				},
 			},
 			// One stable object: the controller compares its identity to detect a session change.
 			getContext: () => this.#context,
 			loadThinkingLevels: async () => getSupportedThinkingLevels,
-			hasPendingInput: () => [...this.#inputs.values()].some((input) => input.state === "submitted" || input.state === "running"),
+			hasPendingInput: () =>
+				this.#startingTurn !== undefined ||
+				[...this.#inputs.values()].some((input) => input.state === "submitted" || input.state === "running"),
 		});
 		const events = await watchEvents(this.#agent.harness, this.#agent.root.id, context);
 		events.start(async (batch) => {
+			for (const event of batch) {
+				if (event.type === "submission") this.#recordSubmissionEntry(event.record);
+			}
 			for (const event of batch) await this.#onEvent(event);
 		});
 		this.#events = events;
@@ -245,7 +281,14 @@ export class Runner {
 			// a new identity
 		}
 		const identity = { sessionGuid: randomUUID() };
-		await writeFile(file, `${JSON.stringify(identity, null, 2)}\n`, "utf8");
+		const tmp = `${file}.${randomUUID()}.tmp`;
+		try {
+			await writeFile(tmp, `${JSON.stringify(identity, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+			await rename(tmp, file);
+		} catch (error) {
+			await unlink(tmp).catch(() => {});
+			throw error;
+		}
 		return identity;
 	}
 
@@ -277,7 +320,9 @@ export class Runner {
 			this.#connectedAt = Date.now();
 			this.#startHeartbeat(ws);
 			this.#log(`toilet-pi: connected as ${this.#name ?? "(unnamed)"} (${this.#identity?.sessionGuid})`);
-			void this.#sendHello();
+			void this.#sendHello(ws).catch((error) =>
+				this.#log(`toilet-pi: hello failed: ${error instanceof Error ? error.message : String(error)}`),
+			);
 		});
 		ws.on("message", (data) => {
 			if (this.#ws !== ws) return;
@@ -298,7 +343,9 @@ export class Runner {
 			if (lifetime >= 30_000) this.#reconnectAttempt = 0;
 			const why = reason.toString();
 			this.#log(`toilet-pi: disconnected (${code}${why ? `: ${why}` : ""}); connected for ${lifetime}ms; last pong ${this.#lastPongAt ? `${Date.now() - this.#lastPongAt}ms ago` : "not received"}`);
-			for (const input of this.#inputs.values()) if (input.state === "submitted") input.state = "unknown";
+			for (const input of this.#inputs.values()) {
+				if (input.state === "submitted" && !input.waiting) input.state = "unknown";
+			}
 			if (this.#stopped) return;
 			if (why === "replaced") {
 				this.#log("toilet-pi: another runner connected with this session id; reconnecting in a minute");
@@ -320,7 +367,10 @@ export class Runner {
 		this.#reconnectTimer = setTimeout(() => {
 			this.#reconnectTimer = undefined;
 			this.#reconnectAttempt += 1;
-			void this.#connect();
+			void this.#connect().catch((error) => {
+				this.#log(`toilet-pi: reconnect failed: ${error instanceof Error ? error.message : String(error)}`);
+				this.#scheduleReconnect();
+			});
 		}, ms);
 	}
 
@@ -434,8 +484,10 @@ export class Runner {
 		return total;
 	}
 
-	async #sendHello(): Promise<void> {
+	async #sendHello(ws: WebSocket): Promise<void> {
 		if (this.#identity === undefined) return;
+		const history = await this.#history(HELLO_ENTRIES);
+		if (this.#ws !== ws || ws.readyState !== WebSocket.OPEN) return;
 		const model = this.#config.provider && this.#config.modelId ? this.#agent.modelRuntime.getModel(this.#config.provider, this.#config.modelId) : undefined;
 		this.#send({
 			type: "hello",
@@ -456,7 +508,7 @@ export class Runner {
 			busy: this.#busy,
 			streamingText: this.#busy ? this.#partial.text : null,
 			streamingThinkingText: this.#busy ? this.#partial.thinking : null,
-			history: await this.#history(HELLO_ENTRIES),
+			history,
 			updatedAt: Date.now(),
 		});
 	}
@@ -505,7 +557,18 @@ export class Runner {
 			}
 		}
 		if (type === "session_request") {
-			const response = await this.#controller!.run(message);
+			this.#pendingConfigError = undefined;
+			let response = await this.#controller!.run(message);
+			await this.#pendingConfig;
+			if (this.#pendingConfigError !== undefined && response.success === true) {
+				response = {
+					type: "session_response",
+					requestId: message.requestId,
+					sessionGuid: message.sessionGuid,
+					success: false,
+					error: { code: "runtime_error", message: "Runtime model operation failed" },
+				};
+			}
 			this.#send(response);
 			if (message.operation === "configure") this.#emit({ type: "configuration", configuration: this.#controller!.configuration() });
 			return;
@@ -536,7 +599,9 @@ export class Runner {
 		this.#emit({ type: "input_status", input: { inputId, sessionGuid: this.#identity?.sessionGuid, state, updatedAt: Date.now() } });
 		if (state !== "submitted" && state !== "running") {
 			if (this.#inputs.size > 1024) {
-				for (const [id, each] of this.#inputs) if (each.state !== "submitted" && each.state !== "running") this.#inputs.delete(id);
+				for (const [id, each] of this.#inputs) {
+					if (!each.waiting && each.state !== "submitted" && each.state !== "running") this.#inputs.delete(id);
+				}
 			}
 		}
 	}
@@ -547,47 +612,89 @@ export class Runner {
 		this.#inputs.set(inputId, { inputId, state: "submitted" });
 		if (this.#controller?.isConfiguring()) return this.#publish(inputId, "failed");
 		this.#publish(inputId, "submitted");
-		if (this.#busy && mode === "prompt") return this.#publish(inputId, "failed");
-		await this.#submit(inputId, text);
+		const busyNow = this.#busy || this.#startingTurn !== undefined;
+		if (busyNow && mode === "prompt") return this.#publish(inputId, "failed");
+		if (busyNow) {
+			if (this.#startingTurn !== undefined) await this.#startingTurn;
+			await this.#submit(inputId, text, true);
+			return;
+		}
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		this.#startingTurn = gate;
+		try {
+			await this.#submit(inputId, text, false);
+		} finally {
+			if (this.#startingTurn === gate) this.#startingTurn = undefined;
+			release();
+		}
 	}
 
-	async #submit(inputId: string, text: string): Promise<void> {
+	async #submit(inputId: string, text: string, steer: boolean): Promise<void> {
 		let submission: Submission;
 		try {
-			submission = this.#busy ? await this.#agent.optchat.steer(text, inputId) : await this.#agent.optchat.turn(text, { requestId: inputId });
+			submission = steer || this.#busy ? await this.#agent.optchat.steer(text, inputId) : await this.#agent.optchat.turn(text, { requestId: inputId });
 		} catch (error) {
 			this.#log(`toilet-pi: input ${inputId} failed: ${error instanceof Error ? error.message : String(error)}`);
 			this.#publish(inputId, "failed");
 			return;
 		}
 		const tracked = this.#inputs.get(inputId);
-		if (tracked !== undefined) tracked.submissionId = submission.id as number;
+		if (tracked !== undefined) {
+			tracked.submissionId = submission.id as number;
+			tracked.waiting = true;
+		}
 		this.#bySubmission.set(submission.id as number, inputId);
 		this.#emit({ type: "queued_input_remove", inputId });
 		// The run may have started before this handle came back: a placed input is running.
 		const status = await submission.status(context).catch(() => undefined);
-		if (status !== undefined && status.status !== "queued") this.#running(inputId);
+		if (status !== undefined) {
+			if ("entry" in status && status.entry !== undefined) {
+				this.#byEntry.set(status.entry as unknown as number, inputId);
+			}
+			if (status.status !== "queued") this.#running(inputId);
+		}
 		void submission
 			.wait(context)
 			.then((settled) => {
 				this.#bySubmission.delete(submission.id as number);
+				if (tracked !== undefined) tracked.waiting = false;
 				this.#running(inputId);
 				if (settled.status === "done") this.#publish(inputId, "settled");
 				else this.#publish(inputId, settled.reason === "aborted" ? "aborted" : "failed");
 			})
-			.catch(() => this.#publish(inputId, "unknown"));
+			.catch(() => {
+				this.#bySubmission.delete(submission.id as number);
+				if (tracked !== undefined) tracked.waiting = false;
+				this.#publish(inputId, "unknown");
+			});
 	}
 
 	/** The hub accepts only submitted → running → a terminal state: publish "running" once, on the way. */
 	#running(inputId: string): void {
 		const input = this.#inputs.get(inputId);
-		if (input !== undefined && input.state === "submitted") this.#publish(inputId, "running");
+		if (input !== undefined && (input.state === "submitted" || input.state === "unknown")) this.#publish(inputId, "running");
+	}
+
+	#recordSubmissionEntry(record: { id: SubmissionId; type: string; requestId?: string; entry?: unknown }): void {
+		if (record.type !== "input" || record.entry === undefined) return;
+		const inputId =
+			this.#bySubmission.get(record.id as unknown as number) ??
+			(record.requestId !== undefined && this.#inputs.has(record.requestId) ? record.requestId : undefined);
+		if (inputId === undefined) return;
+		this.#byEntry.set(record.entry as unknown as number, inputId);
+		this.#running(inputId);
 	}
 
 	// --- from the conversation
 
 	async #onEvent(event: AgentEvent): Promise<void> {
 		switch (event.type) {
+			case "submission":
+				this.#recordSubmissionEntry(event.record);
+				return;
 			case "run_start":
 				this.#busy = true;
 				this.#emit({ type: "busy", busy: true });
@@ -598,6 +705,9 @@ export class Runner {
 				return;
 			case "run_end":
 				this.#busy = false;
+				this.#partial.reset();
+				this.#tools.clear();
+				this.#byEntry.clear();
 				this.#emit({ type: "busy", busy: false });
 				return;
 			case "message_start":
@@ -621,6 +731,7 @@ export class Runner {
 			case "message_end": {
 				const message = event.entry.model?.[0];
 				if (message?.role === "assistant") {
+					this.#partial.reset();
 					this.#emit({ type: "assistant_stream_end" });
 					if (Number.isFinite(message.usage?.totalTokens)) this.#contextTokens = message.usage.totalTokens;
 					if (Number.isFinite(message.usage?.cost?.total)) this.#costUsd = (this.#costUsd ?? 0) + message.usage.cost.total;
@@ -629,8 +740,12 @@ export class Runner {
 				const sanitized = sanitize(event.entry, this.#tools);
 				if (sanitized !== null) {
 					if (sanitized.role === "user") {
-						const placed = [...this.#inputs.values()].find((input) => input.state === "running" && input.submissionId !== undefined);
-						if (placed !== undefined) sanitized.remoteInputId = placed.inputId;
+						const entryId = event.entry.id as unknown as number;
+						const remoteInputId = this.#byEntry.get(entryId);
+						if (remoteInputId !== undefined) {
+							sanitized.remoteInputId = remoteInputId;
+							this.#byEntry.delete(entryId);
+						}
 					}
 					this.#emit({ type: "message", message: { ...sanitized, entryId: String(event.entry.id) } });
 					if (sanitized.role === "toolResult") this.#tools.delete(String(sanitized.toolCallId));

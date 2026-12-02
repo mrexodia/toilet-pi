@@ -107,7 +107,78 @@ test("history rejects missing cursors and marks corrupt parent chains and long U
   assert.equal(missing.complete, false);
   const page = buildHistoryPage([message("a", null, "😀".repeat(30000))]);
   assert.equal(page.truncated, true); assert.equal(page.complete, false);
-  assert(Buffer.byteLength(page.messages[0].text) < 52000);
+  assert(Buffer.byteLength(page.messages[0].text) <= 50 * 1024);
+  assert.equal(page.messages[0].text.includes("\uFFFD"), false, "UTF-8 truncation must not split codepoints");
+});
+
+test("history-page returns newest messages under 1 MiB cap when since is null/undefined, handles trailing non-id entries, numeric timestamps, and errorMessage with partial text", () => {
+  // 30 large messages (~45 KiB each -> > 1 MiB total)
+  const bigEntries = Array.from({ length: 30 }, (_, i) => ({
+    type: "message",
+    id: `m-${i}`,
+    parentId: i === 0 ? null : `m-${i - 1}`,
+    timestamp: 1_700_000_000_000 + i,
+    message: { role: "user", content: `msg-${i}-` + "x".repeat(45_000) },
+  }));
+  for (const sinceValue of [undefined, null]) {
+    const page = buildHistoryPage(bigEntries, { since: sinceValue, last: 30 });
+    assert.equal(page.truncated, true);
+    assert.equal(page.complete, false);
+    assert.ok(page.messages.length > 0 && page.messages.length < 30);
+    assert.equal(page.messages.at(-1).entryId, "m-29", "must return newest messages");
+    assert.equal(page.messages[0].entryId, `m-${30 - page.messages.length}`);
+    assert.equal(page.messages.at(-1).timestamp, 1_700_000_000_029);
+  }
+
+  // Trailing entry without id should still recover persisted branch and mark complete=false.
+  const trailing = selectPersistedBranch([
+    message("a", null, "first"),
+    message("b", "a", "second"),
+    { type: "custom_note", note: "no-id" },
+  ]);
+  assert.equal(trailing.leafId, "b");
+  assert.equal(trailing.complete, false);
+  assert.deepEqual(trailing.entries.map((e) => e.id), ["a", "b"]);
+
+  // Non-array raw.content and errorMessage preservation alongside partial assistant text.
+  const mixed = buildHistoryPage([
+    { type: "message", id: "u1", timestamp: 1000, message: { role: "user", content: { malformed: true } } },
+    {
+      type: "message",
+      id: "a1",
+      timestamp: 2000,
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "partial output" }],
+        stopReason: "error",
+        errorMessage: "upstream rate limit",
+      },
+    },
+  ]);
+  assert.equal(mixed.messages[0].text, "");
+  assert.equal(mixed.messages[0].timestamp, 1000);
+  assert.equal(mixed.messages[1].text, "partial output\n\nError: upstream rate limit");
+  assert.equal(mixed.messages[1].timestamp, 2000);
+});
+
+test("input-tracker validates dispatch fields, guards malformed content, and reconciles non-settlement runtimes", () => {
+  const f = trackerFixture();
+  assert.throws(() => f.tracker.dispatch({ inputId: "bad id!", sessionGuid: "session", mode: "prompt", text: "hi" }), /Invalid inputId/);
+  assert.throws(() => f.tracker.dispatch({ inputId: "ok-id", sessionGuid: "session", mode: "invalid", text: "hi" }), /Invalid input mode/);
+  assert.throws(() => f.tracker.dispatch({ inputId: "ok-id", sessionGuid: "session", mode: "prompt", text: 123 }), /Invalid input text/);
+  assert.equal(f.tracker.inputIdFor({ role: "user", content: { notAnArray: true } }), null);
+  assert.equal(f.tracker.inputIdFor({ role: "user", content: [null, { type: "text", text: "plain" }] }), null);
+
+  // Non-settlement runtime reconciliation transitions active inputs to "unknown" (never "settled") and unblocks next prompt.
+  f.dispatch("omp-1");
+  f.tracker.messageStart({ role: "user", content: f.messages[0].text });
+  f.tracker.messageEnd({ role: "assistant", stopReason: "stop" });
+  f.tracker.reconcileWithoutSettlement();
+  assert.equal(f.events.at(-1).state, "unknown");
+  assert.equal(f.tracker.pending(), false);
+  f.dispatch("omp-2");
+  assert.equal(f.events.at(-1).inputId, "omp-2");
+  assert.equal(f.events.at(-1).state, "submitted");
 });
 
 test("CLI validates dispatch flags before connecting and renders input IDs before transmission", async () => {

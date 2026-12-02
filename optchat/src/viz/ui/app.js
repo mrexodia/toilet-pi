@@ -175,6 +175,7 @@ function applyFrame(k, anim) {
 		st.built.set(b.key, { l, i, size: b.size, ms: b.ms, born: now });
 		st.building.delete(b.key);
 		st.failed.delete(b.key);
+		cache.delete(`/api/node?key=${b.key}`);
 	}
 	if (f.view) {
 		splice(st.view, f.view);
@@ -652,11 +653,30 @@ function hideTip() {
 }
 
 const cache = new Map();
+const CACHE_MAX = 512;
 function cached(url) {
-	if (!cache.has(url)) cache.set(url, api(url).catch((e) => (cache.delete(url), Promise.reject(e))));
-	return cache.get(url);
+	if (cache.has(url)) {
+		const hit = cache.get(url);
+		cache.delete(url);
+		cache.set(url, hit);
+		return hit;
+	}
+	const promise = api(url).catch((e) => {
+		cache.delete(url);
+		return Promise.reject(e);
+	});
+	cache.set(url, promise);
+	while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
+	return promise;
 }
-const nodeInfo = (key) => cached(`/api/node?key=${key}`);
+const nodeInfo = (key) => {
+	const url = `/api/node?key=${key}`;
+	const promise = cached(url);
+	promise.then((node) => {
+		if (node && node.text === null) cache.delete(url);
+	}, () => {});
+	return promise;
+};
 const messagesIn = (a, z, limit, chars) => cached(`/api/messages?from=${a}&to=${z}&limit=${limit}&chars=${chars}`);
 
 function msgHtml(m, { full = false } = {}) {
@@ -814,7 +834,7 @@ function renderContext() {
 		items = segItems(r.segments);
 		const u = r.usage;
 		const cachePct = u && u.input + u.cacheRead > 0 ? Math.round((100 * u.cacheRead) / (u.input + u.cacheRead + u.cacheWrite)) : null;
-		sub = `<span class="badge ${r.kind}">${r.kind}</span> <b>#${r.id}</b> ${esc(r.label)} · ${esc(r.provider)}/${esc(r.model)} · ${fmtDate(r.started)}${r.ended ? ` · ${fmtDur(r.ended - r.started)}` : ` · <span class="spin"></span> running`}${u ? ` · in ${fmtTok(u.input + u.cacheRead + u.cacheWrite)} tokens${cachePct !== null ? ` (${cachePct}% cached)` : ""} · out ${fmtTok(u.output)}${u.cost ? ` · $${u.cost.toFixed(4)}` : ""}` : ""}${r.error ? ` · <span style="color:#ff9a92">${esc(r.error.slice(0, 160))}</span>` : ""}<br><span class="dim">Recorded exactly as it was sent: each block is part of the provider-neutral context; <b>Full request…</b> shows the wire payload.</span>`;
+		sub = `<span class="badge ${esc(r.kind)}">${esc(r.kind)}</span> <b>#${r.id}</b> ${esc(r.label)} · ${esc(r.provider)}/${esc(r.model)} · ${fmtDate(r.started)}${r.ended ? ` · ${fmtDur(r.ended - r.started)}` : ` · <span class="spin"></span> running`}${u ? ` · in ${fmtTok(u.input + u.cacheRead + u.cacheWrite)} tokens${cachePct !== null ? ` (${cachePct}% cached)` : ""} · out ${fmtTok(u.output)}${u.cost ? ` · $${u.cost.toFixed(4)}` : ""}` : ""}${r.error ? ` · <span style="color:#ff9a92">${esc(r.error.slice(0, 160))}</span>` : ""}<br><span class="dim">Recorded exactly as it was sent: each block is part of the provider-neutral context; <b>Full request…</b> shows the wire payload.</span>`;
 	} else if (S.mode === "recon" && S.recon) {
 		items = segItems(S.recon.segments);
 		sub = `<b>${S.recon.mode === "turn" ? "A turn's first request" : "A turn starting now"}</b> · ${fmtDate(S.recon.t)}<br><span class="dim">${esc(S.recon.note)}</span>`;
@@ -1031,7 +1051,7 @@ function reqRow(r) {
 	const tokens = u ? `in ${fmtTok(u.input + u.cacheRead + u.cacheWrite)}${u.cacheRead ? ` (${fmtTok(u.cacheRead)} cached)` : ""} · out ${fmtTok(u.output)}` : "";
 	const status = r.ended == null ? `<span class="spin"></span> running` : r.error ? `<span class="err">${esc(r.error.slice(0, 80))}</span>` : `${fmtDur(r.ended - r.started)}`;
 	return `<div class="req${S.selReq === r.id ? " sel" : ""}" data-req="${r.id}">
-		<span class="badge ${r.kind}">${r.kind === "compaction" ? "compact" : r.kind}</span>
+		<span class="badge ${esc(r.kind)}">${r.kind === "compaction" ? "compact" : esc(r.kind)}</span>
 		<span class="label" title="${esc(r.label)}">${esc(r.label)}</span>
 		<span class="when">${fmtClock(r.started)}</span>
 		<span class="meta">#${r.id} · ${esc(r.model)} · ${status}${tokens ? ` · ${tokens}` : ""}${u?.cost ? ` · $${u.cost.toFixed(4)}` : ""}</span>
@@ -1104,7 +1124,7 @@ async function selectRequest(id, { seek: move = false, quiet = false } = {}) {
 function showRequestDetail(r) {
 	const u = r.usage;
 	const rows = [
-		["kind", `<span class="badge ${r.kind}">${r.kind}</span>`],
+		["kind", `<span class="badge ${esc(r.kind)}">${esc(r.kind)}</span>`],
 		["model", `${esc(r.provider)}/${esc(r.model)} <span class="dim">(${esc(r.api)})</span>`],
 		["settings", esc(JSON.stringify(r.settings))],
 		["started", fmtDate(r.started)],
@@ -1126,10 +1146,17 @@ function showRequestDetail(r) {
 const modal = $("#modal");
 let modalTabs = [];
 let modalText = "";
+let modalBlobUrl = null;
+function revokeModalBlob() {
+	if (modalBlobUrl) {
+		URL.revokeObjectURL(modalBlobUrl);
+		modalBlobUrl = null;
+	}
+}
 function highlight(json) {
 	const s = esc(json);
 	if (s.length > 1_500_000) return s;
-	return s.replace(/(&quot;(?:[^&]|&(?!quot;))*?&quot;)(\s*:)?|\b(true|false|null)\b|(-?\b\d+(?:\.\d+)?(?:e[+-]?\d+)?\b)/g, (m, str, colon, lit, num) => {
+	return s.replace(/(&quot;(?:\\(?:&quot;|&amp;|&lt;|&gt;|.)|[^\\&]|&(?!quot;))*&quot;)(\s*:)?|\b(true|false|null)\b|(-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)/g, (m, str, colon, lit, num) => {
 		if (str) return colon ? `<span class="j-k">${str}</span>${colon}` : `<span class="j-s">${str}</span>`;
 		if (lit) return `<span class="j-b">${lit}</span>`;
 		return `<span class="j-n">${num}</span>`;
@@ -1165,6 +1192,7 @@ function readable(context, response) {
 }
 
 function showModalTab(k) {
+	revokeModalBlob();
 	const tab = modalTabs[k];
 	for (const [j, b] of [...$("#modal-tabs").children].entries()) b.classList.toggle("on", j === k);
 	modalText = typeof tab.value === "string" ? tab.value : JSON.stringify(tab.value, null, 2);
@@ -1176,7 +1204,8 @@ function showModalTab(k) {
 		dl.removeAttribute("download");
 		dl.setAttribute("download", "");
 	} else {
-		dl.href = URL.createObjectURL(new Blob([modalText], { type: "application/json" }));
+		modalBlobUrl = URL.createObjectURL(new Blob([modalText], { type: "application/json" }));
+		dl.href = modalBlobUrl;
 		dl.setAttribute("download", tab.file ?? "optchat.json");
 	}
 }
@@ -1226,6 +1255,7 @@ $("#modal-copy").onclick = async () => {
 	$("#modal-copy").textContent = "Copied";
 	setTimeout(() => ($("#modal-copy").textContent = "Copy"), 1200);
 };
+modal.addEventListener("close", revokeModalBlob);
 modal.addEventListener("click", (ev) => {
 	if (ev.target === modal) modal.close();
 });
@@ -1350,7 +1380,7 @@ tl.addEventListener("mousemove", (ev) => {
 	if (!f) return hideTip();
 	showTip(
 		near.length
-			? near.slice(0, 6).map((q) => `<div class="t"><span class="badge ${q.kind}">${q.kind}</span> #${q.id}</div><div class="s">${fmtDate(q.started)} · ${esc(q.label)}</div>`).join("") + `<div class="s">click to open</div>`
+			? near.slice(0, 6).map((q) => `<div class="t"><span class="badge ${esc(q.kind)}">${esc(q.kind)}</span> #${q.id}</div><div class="s">${fmtDate(q.started)} · ${esc(q.label)}</div>`).join("") + `<div class="s">click to open</div>`
 			: `<div class="t">${fmtDate(f.t)}</div><div class="s">commit ${k + 1} of ${S.frames.length}</div><div>${esc(describe(f))}</div>`,
 		ev,
 	);

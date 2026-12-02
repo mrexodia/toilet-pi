@@ -93,6 +93,22 @@ test("extension routes configuration queries and broadcasts local selections on 
     socket.send(JSON.stringify({ type: "control_command", requestId: "abort", sessionGuid: "isolated-session", operation: "abort" }));
     assert.equal((await waitFor(message => message.requestId === "abort")).success, true);
     assert.equal(aborts, 1);
+
+    // Verify tool_execution_end does not get shadowed by pendingToolCalls so durationMs is populated.
+    await handlers.get("tool_execution_start")({ toolCallId: "tc-1", toolName: "bash", args: { command: "echo hi" } });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    await handlers.get("tool_execution_end")({
+      toolCallId: "tc-1",
+      toolName: "bash",
+      isError: false,
+      result: { content: [{ type: "text", text: "hi" }] },
+    });
+    await handlers.get("message_end")({
+      message: { role: "toolResult", toolCallId: "tc-1", toolName: "bash", content: [{ type: "text", text: "hi" }], isError: false },
+    });
+    const toolMsg = await waitFor(message => message.event?.type === "message" && message.event.message?.toolCallId === "tc-1");
+    assert.equal(typeof toolMsg.event.message.durationMs, "number");
+    assert.ok(toolMsg.event.message.durationMs >= 0);
   } finally {
     hooks.deregister();
     await handlers.get("session_shutdown")?.({}, ctx);
@@ -100,5 +116,99 @@ test("extension routes configuration queries and broadcasts local selections on 
     await new Promise(resolve => server.close(resolve));
     if (previousUrl === undefined) delete process.env.TOILET_PI_SERVER_URL;
     else process.env.TOILET_PI_SERVER_URL = previousUrl;
+  }
+});
+
+test("OMP runtime does not advertise agent_settled_v1, reconciles inputs on agent_end, and never pre-fills raw token in /toilet-pi setup", async () => {
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(server, "listening");
+  const previousUrl = process.env.TOILET_PI_SERVER_URL;
+  const previousRuntime = process.env.TOILET_PI_RUNNER_RUNTIME;
+  process.env.TOILET_PI_SERVER_URL = `ws://127.0.0.1:${server.address().port}/ws?token=omp-secret-token`;
+  process.env.TOILET_PI_RUNNER_RUNTIME = "omp";
+  const hooks = registerHooks({ resolve(specifier, context, next) {
+    if (specifier === "@earendil-works/pi-coding-agent") return { url: "data:text/javascript,export const VERSION = '1.3.0'", shortCircuit: true };
+    return next(specifier, context);
+  } });
+  const handlers = new Map();
+  const commands = new Map();
+  const injected = [];
+  const inputPrompts = [];
+  const pi = {
+    on: (name, handler) => handlers.set(name, handler),
+    registerCommand: (name, opts) => commands.set(name, opts),
+    getThinkingLevel: () => "off",
+    sendUserMessage: (text, options) => injected.push({ text, options }),
+  };
+  const ctx = {
+    model: { provider: "fake", id: "small", contextWindow: 1000 },
+    hasUI: true,
+    ui: {
+      setWidget() {},
+      notify() {},
+      async input(_prompt, defaultValue) {
+        inputPrompts.push(defaultValue);
+        return "";
+      },
+    },
+    isIdle: () => true,
+    hasPendingMessages: () => false,
+    sessionManager: {
+      getSessionId: () => "omp-session",
+      getSessionFile: () => null,
+      getSessionName: () => null,
+      getCwd: () => "/fake",
+      getBranch: () => [],
+    },
+  };
+  const messages = [];
+  let socket;
+  server.on("connection", (connected) => {
+    socket = connected;
+    socket.on("message", (data) => messages.push(JSON.parse(String(data))));
+  });
+  const waitFor = async (predicate) => {
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      const match = messages.find(predicate);
+      if (match) return match;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error("Timed out waiting for OMP extension message");
+  };
+  try {
+    const { default: register } = await import(`../toilet-pi.ts?omp-settlement-test=${Date.now()}`);
+    register(pi);
+    await handlers.get("session_start")({}, ctx);
+    const hello = await waitFor((m) => m.type === "hello");
+    assert.equal(hello.capabilities.includes("agent_settled_v1"), false, "OMP must not advertise agent_settled_v1");
+
+    // /toilet-pi setup UI prompt must not pre-fill the raw token.
+    await commands.get("toilet-pi").handler("setup", ctx);
+    assert.equal(inputPrompts.length, 1);
+    assert.equal(inputPrompts[0].includes("omp-secret-token"), false);
+    assert.match(inputPrompts[0], /^ws:\/\/127\.0\.0\.1:\d+\/ws$/);
+
+    // Send an input, complete agent_end without agent_settled, and verify next prompt is NOT wedged.
+    socket.send(JSON.stringify({ type: "control_command", requestId: "s1", sessionGuid: "omp-session", operation: "send", text: "first", mode: "prompt", inputId: "omp-in-1" }));
+    await waitFor((m) => m.event?.input?.inputId === "omp-in-1" && m.event.input.state === "submitted");
+    const userMsg = { role: "user", content: injected[0].text };
+    await handlers.get("message_start")({ message: userMsg });
+    await handlers.get("message_end")({ message: userMsg });
+    await handlers.get("agent_end")({ messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" }] });
+    await waitFor((m) => m.event?.input?.inputId === "omp-in-1" && m.event.input.state === "unknown");
+    assert.equal(messages.some((m) => m.event?.input?.inputId === "omp-in-1" && m.event.input.state === "settled"), false);
+
+    socket.send(JSON.stringify({ type: "control_command", requestId: "s2", sessionGuid: "omp-session", operation: "send", text: "second", mode: "prompt", inputId: "omp-in-2" }));
+    await waitFor((m) => m.event?.input?.inputId === "omp-in-2" && m.event.input.state === "submitted");
+  } finally {
+    hooks.deregister();
+    await handlers.get("session_shutdown")?.({}, ctx);
+    for (const client of server.clients) client.terminate();
+    await new Promise((resolve) => server.close(resolve));
+    if (previousUrl === undefined) delete process.env.TOILET_PI_SERVER_URL;
+    else process.env.TOILET_PI_SERVER_URL = previousUrl;
+    if (previousRuntime === undefined) delete process.env.TOILET_PI_RUNNER_RUNTIME;
+    else process.env.TOILET_PI_RUNNER_RUNTIME = previousRuntime;
   }
 });

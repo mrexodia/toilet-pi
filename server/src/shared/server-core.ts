@@ -41,6 +41,8 @@ interface EnsureBackgroundOptions {
 }
 
 const DEFAULT_MAX_SESSION_HISTORY_BYTES = 4 * 1024 * 1024
+const DEFAULT_MAX_TOTAL_INACTIVE_HISTORY_BYTES = 32 * 1024 * 1024
+const MAX_HOST_CATALOG_SESSIONS = 1000
 
 export function createServerCore(
   transport: Transport,
@@ -55,6 +57,11 @@ export function createServerCore(
   const authContexts = new Map<string, ConnectionAuth>()
   const pendingSessionSnapshotLoads = new Map<string, unknown>()
   const runnerCapabilities = new Map<string, Set<string>>()
+  const pendingInteractiveHellos = new Map<
+    string,
+    { connId: string; hostId: string; message: HelloRunnerMessage }
+  >()
+  const closingConnections = new Set<string>()
   const pendingRequests = new Map<string, {
     requester: string; runner: string; request: SessionRequest; timeout: unknown
   }>()
@@ -64,6 +71,12 @@ export function createServerCore(
     config.maxSessionHistoryBytes > 0
       ? Math.floor(config.maxSessionHistoryBytes)
       : DEFAULT_MAX_SESSION_HISTORY_BYTES
+  const maxTotalInactiveHistoryBytes =
+    typeof config.maxTotalInactiveHistoryBytes === 'number' &&
+    Number.isFinite(config.maxTotalInactiveHistoryBytes) &&
+    config.maxTotalInactiveHistoryBytes > 0
+      ? Math.floor(config.maxTotalInactiveHistoryBytes)
+      : DEFAULT_MAX_TOTAL_INACTIVE_HISTORY_BYTES
 
   const log =
     config.log ??
@@ -119,10 +132,34 @@ export function createServerCore(
     return permits(authContexts.get(connId), 'read', session?.hostId, sessionGuid)
   }
 
+  function closeConnection(connId: string, code?: number, reason?: string): void {
+    if (closingConnections.has(connId)) return
+    closingConnections.add(connId)
+    try {
+      try {
+        transport.close(connId, code, reason)
+      } catch {
+        // Ignore.
+      }
+      onClose(connId)
+    } finally {
+      closingConnections.delete(connId)
+    }
+  }
+
+  function failStaleRequestsForSession(session: SessionState): void {
+    const owner = getOwnerConnection(session)
+    for (const [id, pending] of pendingRequests) {
+      if (pending.request.sessionGuid === session.sessionGuid && owner !== pending.runner) {
+        failRequest(id, 'owner_changed', 'Session owner changed; inspect state before retrying')
+      }
+    }
+  }
+
   function send(connId: string, payload: ServerMessage): boolean {
     const auth = authContexts.get(connId)
     if (auth?.kind === 'orchestrator') {
-      if (auth.exp <= Math.floor(Date.now() / 1000)) { transport.close(connId, 1008, 'Expired'); return false }
+      if (auth.exp <= Math.floor(Date.now() / 1000)) { closeConnection(connId, 1008, 'Expired'); return false }
       if (payload.type === 'overview') {
         payload = { ...payload, hosts: payload.hosts.filter(h => !auth.hostIds || auth.hostIds.includes(h.hostId)).map(h => ({ ...h,
           sessions: h.sessions.filter(s => permits(auth, 'read', h.hostId, s.sessionGuid)),
@@ -138,11 +175,7 @@ export function createServerCore(
     const sent = transport.send(connId, payload)
     if (!sent) {
       log(`socket send failed for ${connId}`)
-      try {
-        transport.close(connId)
-      } catch {
-        // Ignore.
-      }
+      closeConnection(connId)
     }
     return sent
   }
@@ -155,9 +188,9 @@ export function createServerCore(
   async function onMessage(connId: string, data: string): Promise<void> {
     const auth = authContexts.get(connId)
     if (auth?.kind === 'orchestrator' && auth.exp <= Math.floor(Date.now() / 1000)) {
-      transport.close(connId, 1008, 'Expired'); onClose(connId); return
+      closeConnection(connId, 1008, 'Expired'); return
     }
-    if (data.length > 8 * 1024 * 1024) { transport.close(connId, 1009, 'Message too large'); onClose(connId); return }
+    if (data.length > 8 * 1024 * 1024) { closeConnection(connId, 1009, 'Message too large'); return }
     let raw: unknown
     try {
       raw = JSON.parse(data)
@@ -203,6 +236,9 @@ export function createServerCore(
   }
 
   function onClose(connId: string): void {
+    if (!clients.has(connId) && !authContexts.has(connId) && !runnerCapabilities.has(connId)) {
+      return
+    }
     control.close(connId)
     runnerCapabilities.delete(connId)
     for (const [id, pending] of pendingRequests) {
@@ -317,27 +353,26 @@ export function createServerCore(
     const auth = authContexts.get(connId)
     if (!auth) {
       send(connId, { type: 'error', message: 'Unauthorized connection' })
-      transport.close(connId, 1008, 'Unauthorized')
+      closeConnection(connId, 1008, 'Unauthorized')
       return
     }
 
     const role = message.role
     if (role === 'web' ? auth.kind !== 'admin' && auth.kind !== 'orchestrator' : auth.kind !== 'machine') {
       send(connId, { type: 'error', message: 'Unauthorized role for this token' })
-      transport.close(connId, 1008, 'Unauthorized role')
+      closeConnection(connId, 1008, 'Unauthorized role')
       return
     }
     const previousClient = clients.get(connId)
     if (previousClient && (previousClient.role !== role ||
         ((previousClient.role === 'interactive' || previousClient.role === 'background') && previousClient.sessionGuid !== ('sessionGuid' in message ? message.sessionGuid : null)))) {
       send(connId, { type: 'error', message: 'Reconnect before changing connection identity' })
-      transport.close(connId, 1008, 'Identity changed')
-      onClose(connId)
+      closeConnection(connId, 1008, 'Identity changed')
       return
     }
     if (!['web', 'host-supervisor', 'interactive', 'background'].includes(role)) {
       send(connId, { type: 'error', message: `Unknown role: ${String(role)}` })
-      transport.close(connId, 1008, 'Unknown role')
+      closeConnection(connId, 1008, 'Unknown role')
       return
     }
 
@@ -350,7 +385,7 @@ export function createServerCore(
 
     if (auth.kind !== 'machine') {
       send(connId, { type: 'error', message: 'Unauthorized role for this token' })
-      transport.close(connId, 1008, 'Unauthorized role')
+      closeConnection(connId, 1008, 'Unauthorized role')
       return
     }
 
@@ -361,14 +396,14 @@ export function createServerCore(
 
     if (!message.sessionGuid) {
       send(connId, { type: 'error', message: 'Missing sessionGuid' })
-      transport.close(connId, 1008, 'Missing sessionGuid')
+      closeConnection(connId, 1008, 'Missing sessionGuid')
       return
     }
 
     const known = getKnownSession(message.sessionGuid)
     if (known?.hostId && known.hostId !== auth.machineId) {
       send(connId, { type: 'error', message: 'Session belongs to another host' })
-      transport.close(connId, 1008, 'Host mismatch')
+      closeConnection(connId, 1008, 'Host mismatch')
       return
     }
     clients.set(connId, {
@@ -385,9 +420,6 @@ export function createServerCore(
     hostId: string,
   ): void {
     const previous = hosts.get(hostId)
-    if (previous && previous.conn !== connId && transport.isOpen(previous.conn)) {
-      transport.close(previous.conn, 1000, 'replaced')
-    }
     clients.set(connId, {
       role: 'host-supervisor',
       hostId,
@@ -402,6 +434,9 @@ export function createServerCore(
       conn: connId,
       connectedAt: Date.now(),
     })
+    if (previous && previous.conn !== connId) {
+      closeConnection(previous.conn, 1000, 'replaced')
+    }
     for (const session of sessions.values()) {
       if (session.hostId === hostId) session.hostname = hostname
     }
@@ -445,6 +480,7 @@ export function createServerCore(
       const sessionGuid = typeof message.sessionGuid === 'string' ? message.sessionGuid : null
       const state = webClients.get(connId)
       if (state) state.attachedSessionGuid = sessionGuid
+      enforceInactiveHistoryBudget()
       send(connId, {
         type: 'session_snapshot',
         session: buildSessionSnapshot(sessionGuid),
@@ -485,7 +521,14 @@ export function createServerCore(
       }
 
       if (target) {
-        send(target, { type: 'input', text, inputId })
+        const sent = send(target, { type: 'input', text, inputId })
+        if (!sent) {
+          if (shouldQueueVisibly) removeQueuedInput(session, inputId)
+          send(connId, {
+            type: 'error',
+            message: 'Failed to deliver input to active runner',
+          })
+        }
         return
       }
 
@@ -543,14 +586,27 @@ export function createServerCore(
     }
 
     if (message.type === 'start_background_session') {
-      const session = getKnownSession(message.sessionGuid) || getOrCreateSession(message.sessionGuid)
+      const existing = getKnownSession(message.sessionGuid)
+      const session = existing || createSessionState(message.sessionGuid)
       if (message.hostId) session.hostId = message.hostId
       if (message.sessionFile) session.sessionFile = message.sessionFile
       if (message.cwd) session.cwd = message.cwd
+      if (!existing) {
+        const host = hosts.get(session.hostId || '')
+        if (!host?.conn || !transport.isOpen(host.conn)) {
+          send(connId, {
+            type: 'error',
+            message: 'Could not start background session',
+          })
+          return
+        }
+        sessions.set(session.sessionGuid, session)
+      }
       const started = ensureBackgroundSession(session, {
         requestId: message.requestId || null,
       })
       if (!started) {
+        if (!existing) sessions.delete(session.sessionGuid)
         send(connId, {
           type: 'error',
           message: 'Could not start background session',
@@ -613,12 +669,24 @@ export function createServerCore(
       return
     }
     if (message.type === 'host_sessions') {
+      const rawSessions = Array.isArray(message.sessions) ? message.sessions : []
+      const filtered: CatalogSession[] = []
+      const seen = new Set<string>()
+      for (const entry of rawSessions) {
+        if (filtered.length >= MAX_HOST_CATALOG_SESSIONS) break
+        const normalized = normalizeCatalogSession(entry)
+        if (!normalized.sessionGuid || seen.has(normalized.sessionGuid)) continue
+        const existingSession = sessions.get(normalized.sessionGuid)
+        if (existingSession?.hostId && existingSession.hostId !== client.hostId) continue
+        const existingCatalog = findCatalogSession(normalized.sessionGuid)
+        if (existingCatalog && existingCatalog.hostId !== client.hostId && hosts.has(existingCatalog.hostId)) continue
+        seen.add(normalized.sessionGuid)
+        filtered.push(normalized)
+      }
       hostCatalogs.set(client.hostId, {
         hostId: client.hostId,
         updatedAt: Date.now(),
-        sessions: Array.isArray(message.sessions)
-          ? message.sessions.map((session) => normalizeCatalogSession(session))
-          : [],
+        sessions: filtered,
       })
       broadcastOverview()
       return
@@ -641,7 +709,8 @@ export function createServerCore(
     }
 
     if (message.type === 'runner_status') {
-      if (message.requestId && ['error', 'exited'].includes(message.status || '')) control.launchError(connId, message.requestId)
+      const isFailureOrExit = ['error', 'exited'].includes(message.status || '')
+      if (message.requestId && isFailureOrExit) control.launchError(connId, message.requestId)
       if (message.sessionGuid) {
         const known = getKnownSession(message.sessionGuid)
         if (known?.hostId && known.hostId !== client.hostId) return
@@ -649,6 +718,9 @@ export function createServerCore(
         session.hostId = client.hostId
         session.runnerStatus = message.status || null
         session.updatedAt = Date.now()
+        if (isFailureOrExit && !getOwnerConnection(session)) {
+          clearPendingInputs(session)
+        }
       }
 
       if (message.requestId) {
@@ -704,15 +776,21 @@ export function createServerCore(
         session.streamingThinkingText = null
         session.activeTools.clear()
         session.runnerStatus = 'released'
-        promoteSessionOwner(session)
+        const promotedWithHistory = promoteSessionOwner(session)
+        control.ownerChanged(session.sessionGuid)
+        failStaleRequestsForSession(session)
+        closeConnection(connId, 1000, 'released')
         deliverPendingInputs(session)
-        try {
-          transport.close(connId, 1000, 'released')
-        } catch {
-          // Ignore.
-        }
+        enforceInactiveHistoryBudget()
         broadcastOverview()
-        notifySessionMeta(session.sessionGuid)
+        if (promotedWithHistory) {
+          sendToAttached(session.sessionGuid, {
+            type: 'session_snapshot',
+            session: buildSessionSnapshot(session.sessionGuid),
+          })
+        } else {
+          notifySessionMeta(session.sessionGuid)
+        }
       }
       return
     }
@@ -739,9 +817,6 @@ export function createServerCore(
         'model',
         'configuration',
         'usage',
-        'tool_start',
-        'tool_update',
-        'tool_end',
         'session_name',
         'queued_input_add',
         'queued_input_remove',
@@ -752,18 +827,21 @@ export function createServerCore(
     }
   }
 
-  function registerRunner(connId: string, message: HelloRunnerMessage, hostId: string): void {
-    if (!message.sessionGuid) return
-    const session = getOrCreateSession(message.sessionGuid)
-    runnerCapabilities.set(connId, new Set(message.capabilities || []))
-    session.configuration = message.configuration
-    if (message.role === 'interactive') {
-      replaceConnection(session, 'interactiveConn', connId)
-      session.pendingInteractiveConn = connId
-    } else {
-      replaceConnection(session, 'backgroundConn', connId)
+  function reconcileQueuedInputsFromHistory(session: SessionState, history: SanitizedMessage[]): void {
+    if (!session.queuedInputs.length) return
+    // A runner can deliver inputs while disconnected. Older mirrors also
+    // queued by native entry ID, so reconcile both IDs, never prompt text.
+    const delivered = new Set<string>()
+    for (const row of history) {
+      if (row.role !== 'user') continue
+      if (row.entryId) delivered.add(row.entryId)
+      if (row.remoteInputId) delivered.add(row.remoteInputId)
     }
+    session.queuedInputs = session.queuedInputs.filter(input => !delivered.has(input.inputId))
+  }
 
+  function applyRunnerHelloState(session: SessionState, hostId: string, message: HelloRunnerMessage): boolean {
+    session.configuration = message.configuration
     session.hostId = hostId || session.hostId
     session.hostname = message.hostname || session.hostname || hosts.get(hostId)?.hostname || null
     session.sessionFile = message.sessionFile || session.sessionFile
@@ -787,13 +865,15 @@ export function createServerCore(
         ? message.costUsd
         : session.costUsd
     session.busy = !!message.busy
-    if (Array.isArray(message.history)) {
-      const limited = limitHistoryByBytes(message.history, maxSessionHistoryBytes)
+    const hasHistory = Array.isArray(message.history)
+    if (hasHistory) {
+      const limited = limitHistoryByBytes(message.history!, maxSessionHistoryBytes)
       session.history = limited.history
       session.historyBytes = limited.bytes
       if (limited.dropped > 0) {
-        log(`trimmed ${limited.dropped} history entries for ${message.sessionGuid}`)
+        log(`trimmed ${limited.dropped} history entries for ${session.sessionGuid}`)
       }
+      reconcileQueuedInputsFromHistory(session, message.history!)
     }
     session.streamingText =
       typeof message.streamingText === 'string' ? message.streamingText : null
@@ -802,41 +882,72 @@ export function createServerCore(
     session.runnerStatus = 'running'
     session.updatedAt = getRunnerUpdatedAt(message, session.history)
     clearFinishedTools(session)
+    return hasHistory
+  }
+
+  function registerRunner(connId: string, message: HelloRunnerMessage, hostId: string): void {
+    if (!message.sessionGuid) return
+    const session = getOrCreateSession(message.sessionGuid)
+    runnerCapabilities.set(connId, new Set(message.capabilities || []))
+    if (!session.hostId && hostId) session.hostId = hostId
+    if (!session.hostname) {
+      session.hostname = message.hostname || hosts.get(hostId)?.hostname || null
+    }
+
+    let replacedConn: string | null = null
+    let becameOwner = false
 
     if (message.role === 'interactive') {
+      const previousInteractive = session.interactiveConn
+      if (previousInteractive && previousInteractive !== connId) {
+        replacedConn = previousInteractive
+      }
+      session.interactiveConn = connId
       if (session.backgroundConn && transport.isOpen(session.backgroundConn)) {
+        session.pendingInteractiveConn = connId
         session.owner = 'background'
+        pendingInteractiveHellos.set(session.sessionGuid, { connId, hostId, message })
         send(session.backgroundConn, { type: 'abort_and_release' })
       } else {
         session.pendingInteractiveConn = null
+        pendingInteractiveHellos.delete(session.sessionGuid)
         session.owner = 'interactive'
+        becameOwner = true
       }
     } else {
-      if (
+      const hasOpenInteractive =
         (session.interactiveConn && transport.isOpen(session.interactiveConn)) ||
         (session.pendingInteractiveConn && transport.isOpen(session.pendingInteractiveConn))
-      ) {
-        session.owner = 'interactive'
+      if (hasOpenInteractive) {
+        if (!session.backgroundConn || !transport.isOpen(session.backgroundConn)) {
+          session.owner = 'interactive'
+        }
         send(connId, { type: 'abort_and_release' })
       } else {
+        const previousBackground = session.backgroundConn
+        if (previousBackground && previousBackground !== connId) {
+          replacedConn = previousBackground
+        }
+        session.backgroundConn = connId
         session.owner = 'background'
+        becameOwner = true
       }
     }
 
-    control.hello(connId, hostId, message)
-    const refreshedHistory = getOwnerConnection(session) === connId ? message.history : undefined
-    if (refreshedHistory && session.queuedInputs.length) {
-      // A runner can deliver inputs while disconnected. Older mirrors also
-      // queued by native entry ID, so reconcile both IDs, never prompt text.
-      const delivered = new Set<string>()
-      for (const row of refreshedHistory) {
-        if (row.role !== 'user') continue
-        if (row.entryId) delivered.add(row.entryId)
-        if (row.remoteInputId) delivered.add(row.remoteInputId)
-      }
-      session.queuedInputs = session.queuedInputs.filter(input => !delivered.has(input.inputId))
+    let refreshedHistory = false
+    if (becameOwner) {
+      refreshedHistory = applyRunnerHelloState(session, hostId, message)
+      enforceInactiveHistoryBudget()
     }
-    if (message.launchRequestId) {
+
+    control.hello(connId, hostId, message)
+    failStaleRequestsForSession(session)
+
+    if (replacedConn && replacedConn !== connId) {
+      closeConnection(replacedConn, 1000, 'replaced')
+    }
+
+    if (becameOwner && message.launchRequestId) {
       broadcastWeb({
         type: 'background_session_started',
         requestId: message.launchRequestId,
@@ -847,11 +958,6 @@ export function createServerCore(
       })
     }
 
-    for (const [id, pending] of pendingRequests) {
-      if (pending.request.sessionGuid === session.sessionGuid && getOwnerConnection(session) !== pending.runner) {
-        failRequest(id, 'owner_changed', 'Session owner changed; inspect state before retrying')
-      }
-    }
     deliverPendingInputs(session)
     broadcastOverview()
     if (refreshedHistory) {
@@ -859,22 +965,6 @@ export function createServerCore(
     } else {
       notifySessionMeta(session.sessionGuid)
     }
-  }
-
-  function replaceConnection(
-    session: SessionState,
-    key: 'interactiveConn' | 'backgroundConn',
-    connId: string,
-  ): void {
-    const previous = session[key]
-    if (previous && previous !== connId && transport.isOpen(previous)) {
-      try {
-        transport.close(previous, 1000, 'replaced')
-      } catch {
-        // Ignore.
-      }
-    }
-    session[key] = connId
   }
 
   function applySessionEvent(session: SessionState, event: SessionEvent | undefined): void {
@@ -888,9 +978,12 @@ export function createServerCore(
         break
       case 'message':
         if (event.message) {
-          session.history.push(event.message)
-          session.historyBytes += serializedByteLength(event.message)
-          trimSessionHistory(session, maxSessionHistoryBytes)
+          const fitted = fitMessageToByteBudget(event.message, maxSessionHistoryBytes)
+          if (fitted) {
+            session.history.push(fitted)
+            session.historyBytes += serializedByteLength(fitted)
+            trimSessionHistory(session, maxSessionHistoryBytes)
+          }
         }
         if (event.message?.role === 'user' && event.message.remoteInputId) {
           removeQueuedInput(session, event.message.remoteInputId)
@@ -1000,25 +1093,32 @@ export function createServerCore(
     }
   }
 
-  function promoteSessionOwner(session: SessionState): void {
+  function promoteSessionOwner(session: SessionState): boolean {
     if (session.pendingInteractiveConn && transport.isOpen(session.pendingInteractiveConn)) {
-      session.interactiveConn = session.pendingInteractiveConn
+      const promotedConn = session.pendingInteractiveConn
+      session.interactiveConn = promotedConn
       session.pendingInteractiveConn = null
       session.owner = 'interactive'
-      return
+      const pendingHello = pendingInteractiveHellos.get(session.sessionGuid)
+      pendingInteractiveHellos.delete(session.sessionGuid)
+      if (pendingHello && pendingHello.connId === promotedConn) {
+        return applyRunnerHelloState(session, pendingHello.hostId, pendingHello.message)
+      }
+      return false
     }
 
     if (session.interactiveConn && transport.isOpen(session.interactiveConn)) {
       session.owner = 'interactive'
-      return
+      return false
     }
 
     if (session.backgroundConn && transport.isOpen(session.backgroundConn)) {
       session.owner = 'background'
-      return
+      return false
     }
 
     session.owner = null
+    return false
   }
 
   function handleClose(connId: string): void {
@@ -1030,6 +1130,7 @@ export function createServerCore(
 
     if (client.role === 'web') {
       webClients.delete(connId)
+      enforceInactiveHistoryBudget()
       return
     }
 
@@ -1038,6 +1139,13 @@ export function createServerCore(
       if (host?.conn !== connId) return
       hosts.delete(client.hostId)
       hostCatalogs.delete(client.hostId)
+      for (const session of sessions.values()) {
+        if (session.hostId !== client.hostId) continue
+        if (!session.backgroundConn || !transport.isOpen(session.backgroundConn)) {
+          session.runnerStatus = null
+          clearPendingInputs(session)
+        }
+      }
       pruneInactiveSessionsForHost(client.hostId)
       broadcastOverview()
       broadcastNotice({
@@ -1050,6 +1158,10 @@ export function createServerCore(
 
     const session = sessions.get(client.sessionGuid)
     if (!session) return
+    const pendingHello = pendingInteractiveHellos.get(session.sessionGuid)
+    if (pendingHello?.connId === connId) {
+      pendingInteractiveHellos.delete(session.sessionGuid)
+    }
     const isCurrentConnection =
       client.role === 'interactive'
         ? session.interactiveConn === connId || session.pendingInteractiveConn === connId
@@ -1057,6 +1169,9 @@ export function createServerCore(
     if (!isCurrentConnection) return
 
     const previousOwner = session.owner
+    const wasActiveOwner =
+      (previousOwner === 'interactive' && session.interactiveConn === connId) ||
+      (previousOwner === 'background' && session.backgroundConn === connId)
 
     if (client.role === 'interactive') {
       if (session.interactiveConn === connId) session.interactiveConn = null
@@ -1069,19 +1184,33 @@ export function createServerCore(
       session.pendingInteractiveConn = null
     }
 
-    if (client.role === 'background') {
+    if (wasActiveOwner) {
       session.busy = false
       session.streamingText = null
       session.streamingThinkingText = null
       session.activeTools.clear()
+    }
+    if (client.role === 'background') {
       session.runnerStatus = 'exited'
+    } else if (wasActiveOwner) {
+      session.runnerStatus = null
     }
 
-    promoteSessionOwner(session)
+    const promotedWithHistory = promoteSessionOwner(session)
     deliverPendingInputs(session)
     const removed = maybeRemoveSession(session)
+    if (!removed) enforceInactiveHistoryBudget()
     broadcastOverview()
-    if (!removed) notifySessionMeta(session.sessionGuid)
+    if (!removed) {
+      if (promotedWithHistory) {
+        sendToAttached(session.sessionGuid, {
+          type: 'session_snapshot',
+          session: buildSessionSnapshot(session.sessionGuid),
+        })
+      } else {
+        notifySessionMeta(session.sessionGuid)
+      }
+    }
 
     const roleLabel = client.role === 'interactive' ? 'Interactive session' : 'Background runner'
     const level = previousOwner === client.role ? 'error' : 'info'
@@ -1317,6 +1446,7 @@ export function createServerCore(
 
     session.preview = getSessionPreview({ history: session.history }) || session.preview
     session.updatedAt = Math.max(session.updatedAt || 0, snapshot.updatedAt || 0, Date.now())
+    enforceInactiveHistoryBudget()
 
     sendToAttached(sessionGuid, {
       type: 'session_snapshot',
@@ -1466,13 +1596,52 @@ export function createServerCore(
     return null
   }
 
+  function isSessionAttached(sessionGuid: string): boolean {
+    for (const state of webClients.values()) {
+      if (state.attachedSessionGuid === sessionGuid) return true
+    }
+    return false
+  }
+
+  function enforceInactiveHistoryBudget(): void {
+    let totalBytes = 0
+    const evictable: SessionState[] = []
+    for (const session of sessions.values()) {
+      if (session.history.length === 0 || session.historyBytes <= 0) continue
+      if (getOwnerConnection(session) || isSessionAttached(session.sessionGuid)) continue
+      totalBytes += session.historyBytes
+      evictable.push(session)
+    }
+    if (totalBytes <= maxTotalInactiveHistoryBytes) return
+    evictable.sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0))
+    for (const session of evictable) {
+      if (totalBytes <= maxTotalInactiveHistoryBytes) break
+      totalBytes -= session.historyBytes
+      session.history = []
+      session.historyBytes = 0
+    }
+  }
+
+  function clearPendingInputs(session: SessionState): void {
+    if (session.pendingInputs.length === 0) return
+    const pendingIds = session.pendingInputs.map((entry) => entry.inputId)
+    session.pendingInputs = []
+    for (const inputId of pendingIds) {
+      removeQueuedInput(session, inputId)
+    }
+  }
+
   function deliverPendingInputs(session: SessionState): void {
     const target = getOwnerConnection(session)
     if (!target || session.pendingInputs.length === 0) return
     while (session.pendingInputs.length > 0) {
       const input = session.pendingInputs.shift()
       if (!input?.text) continue
-      send(target, { type: 'input', text: input.text, inputId: input.inputId })
+      if (!send(target, { type: 'input', text: input.text, inputId: input.inputId })) {
+        removeQueuedInput(session, input.inputId)
+        clearPendingInputs(session)
+        return
+      }
     }
   }
 
@@ -1647,6 +1816,75 @@ function serializedByteLength(value: unknown): number {
   }
 }
 
+function truncateUtf8ToBytes(value: string, maxBytes: number): string {
+  if (maxBytes <= 0) return ''
+  const encoder = new TextEncoder()
+  const bytes = encoder.encode(value)
+  if (bytes.byteLength <= maxBytes) return value
+  const decoder = new TextDecoder('utf-8', { fatal: false })
+  return decoder.decode(bytes.subarray(0, maxBytes)).replace(/\uFFFD+$/, '')
+}
+
+function fitMessageToByteBudget(
+  message: SanitizedMessage,
+  maxBytes: number,
+): SanitizedMessage | null {
+  if (serializedByteLength(message) <= maxBytes) return message
+
+  const suffix = '\n…[truncated]'
+  const buildCandidate = (text: string): SanitizedMessage => {
+    const base = {
+      ...(message.entryId !== undefined ? { entryId: message.entryId } : {}),
+      ...(message.timestamp !== undefined ? { timestamp: message.timestamp } : {}),
+    }
+    if (message.role === 'user') {
+      return {
+        ...base,
+        role: 'user',
+        text,
+        ...(message.remoteInputId !== undefined ? { remoteInputId: message.remoteInputId } : {}),
+      }
+    }
+    if (message.role === 'assistant') {
+      return {
+        ...base,
+        role: 'assistant',
+        text,
+        ...(message.stopReason !== undefined ? { stopReason: message.stopReason } : {}),
+      }
+    }
+    return {
+      ...base,
+      role: 'toolResult',
+      toolName: message.toolName,
+      isError: message.isError,
+      text,
+      ...(message.toolCallId !== undefined ? { toolCallId: message.toolCallId } : {}),
+      ...(message.durationMs !== undefined ? { durationMs: message.durationMs } : {}),
+    }
+  }
+
+  const overhead = serializedByteLength(buildCandidate(suffix))
+  if (overhead <= maxBytes) {
+    const budget = Math.max(0, maxBytes - overhead)
+    let truncatedText = `${truncateUtf8ToBytes(message.text || '', budget)}${suffix}`
+    let candidate = buildCandidate(truncatedText)
+    while (serializedByteLength(candidate) > maxBytes && truncatedText.length > suffix.length) {
+      const over = serializedByteLength(candidate) - maxBytes
+      const nextLen = Math.max(0, truncatedText.length - suffix.length - Math.max(1, over))
+      truncatedText = `${truncatedText.slice(0, nextLen)}${suffix}`
+      candidate = buildCandidate(truncatedText)
+    }
+    if (serializedByteLength(candidate) <= maxBytes) return candidate
+  }
+
+  const minimal: SanitizedMessage =
+    message.role === 'toolResult'
+      ? { role: 'toolResult', toolName: message.toolName.slice(0, 32) || 'tool', isError: message.isError, text: '[truncated]' }
+      : { role: message.role, text: '[truncated]' }
+  return serializedByteLength(minimal) <= maxBytes ? minimal : null
+}
+
 function limitHistoryByBytes(
   history: SanitizedMessage[],
   maxBytes: number,
@@ -1661,6 +1899,17 @@ function limitHistoryByBytes(
     start -= 1
   }
 
+  if (start === history.length && history.length > 0) {
+    const fitted = fitMessageToByteBudget(history[history.length - 1], maxBytes)
+    if (fitted) {
+      return {
+        history: [fitted],
+        bytes: serializedByteLength(fitted),
+        dropped: history.length - 1,
+      }
+    }
+  }
+
   return {
     history: history.slice(start),
     bytes,
@@ -1670,6 +1919,14 @@ function limitHistoryByBytes(
 
 function trimSessionHistory(session: SessionState, maxBytes: number): void {
   while (session.history.length > 0 && session.historyBytes > maxBytes) {
+    if (session.history.length === 1) {
+      const fitted = fitMessageToByteBudget(session.history[0], maxBytes)
+      if (fitted) {
+        session.history[0] = fitted
+        session.historyBytes = serializedByteLength(fitted)
+        return
+      }
+    }
     const removed = session.history.shift()
     session.historyBytes = Math.max(0, session.historyBytes - serializedByteLength(removed))
   }

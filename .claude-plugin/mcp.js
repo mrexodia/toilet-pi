@@ -12,14 +12,21 @@ export const INSTRUCTIONS = [
 ].join(" ");
 
 export class StdioMcp {
-	/** Set by the bridge once it exists; until then notifications are dropped and a closed stdin just exits. */
-	onNotification = () => {};
+	#stdin;
+	#stdout;
+	#onNotification = null;
+	#queuedNotifications = [];
+	#closed = false;
+
+	/** Set by the bridge (or start.js during startup); until then a closed stdin just exits. */
 	onClose = () => process.exit(0);
 
-	constructor() {
+	constructor({ stdin = process.stdin, stdout = process.stdout } = {}) {
+		this.#stdin = stdin;
+		this.#stdout = stdout;
 		let buffer = "";
-		process.stdin.setEncoding("utf8");
-		process.stdin.on("data", (chunk) => {
+		stdin.setEncoding("utf8");
+		stdin.on("data", (chunk) => {
 			buffer += chunk;
 			let newline;
 			while ((newline = buffer.indexOf("\n")) >= 0) {
@@ -35,12 +42,45 @@ export class StdioMcp {
 				this.#handle(message);
 			}
 		});
-		process.stdin.on("end", () => this.onClose());
-		process.stdin.on("close", () => this.onClose());
+		stdin.on("end", () => this.#emitClose());
+		stdin.on("close", () => this.#emitClose());
+		stdin.on("error", () => this.#emitClose());
+		stdout.on("error", (error) => {
+			if (error?.code === "EPIPE" || error?.code === "ERR_STREAM_DESTROYED") this.#emitClose();
+		});
+	}
+
+	get onNotification() {
+		return this.#onNotification;
+	}
+
+	set onNotification(handler) {
+		this.#onNotification = typeof handler === "function" ? handler : null;
+		if (this.#onNotification && this.#queuedNotifications.length > 0) {
+			const pending = this.#queuedNotifications.splice(0);
+			for (const { method, params } of pending) {
+				try {
+					this.#onNotification(method, params);
+				} catch {
+					// handler errors must not break flushing
+				}
+			}
+		}
+	}
+
+	#emitClose() {
+		if (this.#closed) return;
+		this.#closed = true;
+		this.onClose();
 	}
 
 	#write(payload) {
-		process.stdout.write(`${JSON.stringify(payload)}\n`);
+		if (this.#stdout.destroyed || !this.#stdout.writable) return;
+		try {
+			this.#stdout.write(`${JSON.stringify(payload)}\n`);
+		} catch (error) {
+			if (error?.code === "EPIPE" || error?.code === "ERR_STREAM_DESTROYED") this.#emitClose();
+		}
 	}
 
 	#handle(message) {
@@ -62,7 +102,11 @@ export class StdioMcp {
 					return this.#write({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: `Method not found: ${message.method}` } });
 			}
 		}
-		if (message.id === undefined && typeof message.method === "string") this.onNotification(message.method, message.params ?? {});
+		if (message.id === undefined && typeof message.method === "string") {
+			const params = message.params ?? {};
+			if (this.#onNotification) this.#onNotification(message.method, params);
+			else if (this.#queuedNotifications.length < 256) this.#queuedNotifications.push({ method: message.method, params });
+		}
 	}
 
 	notify(method, params) {

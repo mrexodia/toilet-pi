@@ -1,4 +1,4 @@
-const CACHE_NAME = 'toilet-pi-v11';
+const CACHE_NAME = 'toilet-pi-v12';
 const APP_ASSETS = [
   './',
   './index.html',
@@ -18,18 +18,23 @@ const APP_ASSETS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_ASSETS)).catch(() => undefined),
+    caches
+      .open(CACHE_NAME)
+      .then((cache) => cache.addAll(APP_ASSETS))
+      .then(() => self.skipWaiting())
+      .catch(() => undefined),
   );
-  self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))),
-    ),
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))),
+      )
+      .then(() => self.clients.claim()),
   );
-  self.clients.claim();
 });
 
 self.addEventListener('fetch', (event) => {
@@ -38,6 +43,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.endsWith('/ws')) return;
+  if (url.pathname.includes('/auth/')) return;
 
   const isShellRequest =
     request.mode === 'navigate' ||
@@ -55,14 +61,17 @@ self.addEventListener('fetch', (event) => {
       .then((response) => {
         if (response && response.ok) {
           const copy = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => undefined);
+          event.waitUntil(
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => undefined),
+          );
         }
         return response;
       })
       .catch(async () => {
         const cached = await caches.match(request);
         if (cached) return cached;
-        return caches.match('./index.html');
+        if (request.mode === 'navigate') return caches.match('./index.html');
+        return new Response('', { status: 504, statusText: 'Offline' });
       }),
   );
 });

@@ -16,7 +16,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { mkdirSync, unlinkSync, watch } from "node:fs";
+import { chmodSync, unlinkSync, watch } from "node:fs";
 import { createServer } from "node:net";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
@@ -24,9 +24,9 @@ import WebSocket from "ws";
 import { buildHistoryPage } from "../history-page.js";
 import { createRunnerSocketFactory } from "../runner-socket.js";
 import { buildConnectUrl, parseToiletPiInput, readToiletPiConfig, redactUrlTokens } from "../toilet-pi-config.js";
-import { endpoint, endpointIsFile, isClaudeCode, parentOf, runDir, sessionEndpoint, windowsParentOf } from "./ipc.js";
+import { endpoint, endpointIsFile, ensureRunDir, ipcSecret, isClaudeCode, isValidSessionId, parentOf, sessionEndpoint, verifyIpcAuth, windowsParentOf } from "./ipc.js";
 import { log, logToFile } from "./log.js";
-import { locateTranscript, Tail, Transcript, unwrapChannel } from "./transcript.js";
+import { locateTranscript, Tail, Transcript, unwrapChannel, validateTranscriptPath } from "./transcript.js";
 
 const PING_MS = 25_000;
 const PONG_MS = 10_000;
@@ -34,6 +34,9 @@ const MAX_RECONNECT_MS = 30_000;
 const HELLO_MESSAGES = 300;
 const DELIVERY_TIMEOUT_MS = Number(process.env.TOILET_PI_CLAUDE_DELIVERY_MS) || 30_000;
 const POLL_MS = 1000;
+const MAX_IPC_BYTES = 2 * 1024 * 1024;
+const IPC_SOCKET_TIMEOUT_MS = 5000;
+const PERMISSION_TOCTOU_MS = 3000;
 /** Like pi's terminateSession: how long an aborted run gets to stop before Claude Code is ended anyway. */
 const TERMINATE_GRACE_MS = 5000;
 
@@ -45,7 +48,7 @@ const VERDICT_RE = /^\s*(y|yes|allow|n|no|deny)(?:\s+([a-km-z]{5}))?\s*[.!]?\s*$
 
 /**
  * The Claude Code process when it is not this process's parent: on macOS/Linux the nearest ancestor that is Claude
- * Code; on Windows, where processes can't be identified that way, the grandparent (harmless if it isn't Claude).
+ * Code; on Windows, the parent of a `node` shim (or null when `process.ppid` is already Claude Code).
  */
 async function claudeBehindShim() {
 	if (process.platform === "win32") return windowsParentOf(process.ppid);
@@ -61,9 +64,42 @@ function samePath(a, b) {
 	return norm(a) === norm(b);
 }
 
+/** Compute a backtick fence strictly longer than any backtick run in `text` (minimum 3 backticks). */
+function codeFence(text) {
+	let maxRun = 2;
+	for (const match of String(text).matchAll(/`+/g)) {
+		if (match[0].length > maxRun) maxRun = match[0].length;
+	}
+	return "`".repeat(maxRun + 1);
+}
+
+function stableJson(value) {
+	if (value === null || typeof value !== "object") return JSON.stringify(value);
+	if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+	const keys = Object.keys(value).sort();
+	return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(value[k])}`).join(",")}}`;
+}
+
+/**
+ * Compare a hook's `tool_input` against a permission request's `input_preview`.
+ * Returns `true` for a match, `false` for a definite mismatch, or `null` when comparison is inconclusive.
+ */
+function toolInputMatchesPreview(toolInput, inputPreview) {
+	if (toolInput === undefined || typeof inputPreview !== "string") return null;
+	const trimmed = inputPreview.trim();
+	if (trimmed === "") return null;
+	try {
+		return stableJson(toolInput) === stableJson(JSON.parse(trimmed));
+	} catch {
+		if (typeof toolInput === "string") return toolInput.trim() === trimmed;
+		return null;
+	}
+}
+
 export class Bridge {
 	#mcp;
-	#createSocket = createRunnerSocketFactory({ log: (text) => log(text) });
+	#createSocket;
+	#exitOnStop;
 	#hostId = process.env.TOILET_PI_HOST_ID || hostname();
 	#name = process.env.TOILET_PI_SESSION_NAME || null;
 
@@ -73,15 +109,24 @@ export class Bridge {
 	/** @type {Tail | null} */
 	#tail = null;
 	#watcher = null;
+	#generation = 0;
+	#bindQueue = Promise.resolve();
 	#pulling = Promise.resolve();
+	#pullInFlight = false;
+	#pullDirty = false;
 
 	#busy = false;
 	#idleSince = Date.now();
 	#abortRequested = false;
 	/** inputId → { state, text, sentAt } */
 	#inputs = new Map();
-	/** request_id → { tool_name, description, input_preview } */
+	/** request_id → { tool_name, description, input_preview, tool_use_id? } */
 	#permissions = new Map();
+	/** toolName → number of currently active tool calls */
+	#activeTools = new Map();
+	#lastPermissionClosedAt = 0;
+	#claudePid = null;
+	#ipcSecret = null;
 
 	#ws;
 	#stopped = false;
@@ -94,9 +139,11 @@ export class Bridge {
 	#lastPongAt = 0;
 	#timers = [];
 
-	/** @param {{ mcp: import("./mcp.js").StdioMcp }} options */
-	constructor({ mcp }) {
+	/** @param {{ mcp: import("./mcp.js").StdioMcp, createSocket?: (url: string) => any, exitOnStop?: boolean }} options */
+	constructor({ mcp, createSocket, exitOnStop = true }) {
 		this.#mcp = mcp;
+		this.#createSocket = createSocket ?? createRunnerSocketFactory({ log: (text) => log(text) });
+		this.#exitOnStop = exitOnStop;
 		mcp.onNotification = (method, params) => this.#onClaudeNotification(method, params);
 		mcp.onClose = () => void this.stop();
 	}
@@ -104,19 +151,24 @@ export class Bridge {
 	async start() {
 		log(`starting: pid ${process.pid}, parent ${process.ppid}, ${process.platform}, node ${process.version}, ` +
 			`session ${process.env.CLAUDE_CODE_SESSION_ID ?? "(not given)"}, project ${process.env.CLAUDE_PROJECT_DIR ?? process.cwd()}`);
-		if (endpointIsFile) mkdirSync(runDir(), { recursive: true, mode: 0o700 });
+		ensureRunDir();
+		this.#ipcSecret = ipcSecret();
+		if (process.platform !== "win32" && isClaudeCode(process.ppid)) this.#claudePid = process.ppid;
 		// Keyed by the claude process, which is normally this process's parent.
 		await this.#listen(endpoint(process.ppid));
-		this.#timers.push(setInterval(() => void this.#pull(), POLL_MS));
+		this.#timers.push(setInterval(() => this.#schedulePull(), POLL_MS));
 		this.#timers.push(setInterval(() => this.#checkDelivery(), 2000));
 		// A `node` shim (Scoop, Volta, …) makes the parent the shim, not Claude: also listen under Claude's own pid,
 		// so hooks looking up CLAUDE_PID still find this bridge, including after /clear.
 		void claudeBehindShim().then((pid) => {
-			if (pid !== null && !this.#stopped) return this.#listen(endpoint(pid));
+			if (pid !== null && !this.#stopped) {
+				if (process.platform !== "win32") this.#claudePid = pid;
+				return this.#listen(endpoint(pid));
+			}
 		});
 		// Claude Code tells its MCP servers the session id: join the hub now rather than waiting for the first hook.
 		const sessionGuid = process.env.CLAUDE_CODE_SESSION_ID;
-		if (sessionGuid) {
+		if (isValidSessionId(sessionGuid)) {
 			await this.#bind({ session_id: sessionGuid, transcript_path: locateTranscript(sessionGuid), cwd: process.env.CLAUDE_PROJECT_DIR ?? process.cwd() });
 		}
 	}
@@ -126,8 +178,10 @@ export class Bridge {
 
 	/** Listen for hooks on `path`; a failure (such as another bridge already using it) is logged and skipped. */
 	async #listen(path) {
+		if (this.#stopped) return false;
 		if (this.#listeners.has(path)) return true;
 		if (endpointIsFile) {
+			ensureRunDir();
 			try {
 				unlinkSync(path);
 			} catch {
@@ -136,13 +190,31 @@ export class Bridge {
 		}
 		const server = createServer((socket) => this.#onHookConnection(socket));
 		try {
-			await new Promise((resolve, reject) => {
+			await new Promise((resolvePromise, reject) => {
 				server.once("error", reject);
-				server.listen(path, resolve);
+				server.listen(path, resolvePromise);
 			});
 		} catch (error) {
 			log(`could not listen on ${path}: ${error instanceof Error ? error.message : String(error)}`);
 			return false;
+		}
+		if (this.#stopped) {
+			server.close();
+			if (endpointIsFile) {
+				try {
+					unlinkSync(path);
+				} catch {
+					// already gone
+				}
+			}
+			return false;
+		}
+		if (endpointIsFile) {
+			try {
+				chmodSync(path, 0o600);
+			} catch (error) {
+				log(`could not chmod socket ${path}: ${error instanceof Error ? error.message : String(error)}`);
+			}
 		}
 		server.on("error", () => {});
 		this.#listeners.set(path, server);
@@ -166,25 +238,51 @@ export class Bridge {
 
 	#onHookConnection(socket) {
 		let buffer = "";
+		let handled = false;
 		socket.setEncoding("utf8");
-		socket.on("data", (chunk) => {
+		socket.setTimeout(IPC_SOCKET_TIMEOUT_MS, () => socket.destroy());
+		const onData = (chunk) => {
+			if (handled) return;
 			buffer += chunk;
+			if (Buffer.byteLength(buffer, "utf8") > MAX_IPC_BYTES) {
+				handled = true;
+				socket.off("data", onData);
+				socket.destroy();
+				return;
+			}
 			const newline = buffer.indexOf("\n");
 			if (newline < 0) return;
+			handled = true;
+			socket.off("data", onData);
+			socket.pause();
 			let input;
 			try {
 				input = JSON.parse(buffer.slice(0, newline));
 			} catch {
-				socket.end("{}\n");
+				socket.destroy();
 				return;
 			}
-			this.onHook(input)
+			let secret;
+			try {
+				secret = this.#ipcSecret ?? ipcSecret();
+			} catch {
+				socket.destroy();
+				return;
+			}
+			if (!input || typeof input !== "object" || !verifyIpcAuth(input._auth, secret)) {
+				log("rejected unauthenticated hook IPC request");
+				socket.destroy();
+				return;
+			}
+			const { _auth: _ignored, ...cleanInput } = input;
+			this.onHook(cleanInput)
 				.catch((error) => {
-					log(`hook ${input?.hook_event_name}: ${error instanceof Error ? error.message : String(error)}`);
+					log(`hook ${cleanInput?.hook_event_name}: ${error instanceof Error ? error.message : String(error)}`);
 					return null;
 				})
-				.then((output) => socket.end(`${JSON.stringify(output ? { output } : {})}\n`));
-		});
+				.then((output) => socket.end(`${JSON.stringify(output ? { _auth: secret, output } : { _auth: secret })}\n`));
+		};
+		socket.on("data", onData);
 		socket.on("error", () => {});
 	}
 
@@ -192,10 +290,12 @@ export class Bridge {
 		if (this.#stopped) return;
 		this.#stopped = true;
 		for (const timer of this.#timers) clearInterval(timer);
+		this.#timers = [];
 		this.#watcher?.close();
+		this.#watcher = null;
 		this.#disconnect("shutdown");
 		for (const path of [...this.#listeners.keys()]) this.#unlisten(path);
-		setTimeout(() => process.exit(0), 200).unref();
+		if (this.#exitOnStop) setTimeout(() => process.exit(0), 200).unref();
 	}
 
 	// --- hooks -------------------------------------------------------------------------------------------------
@@ -205,11 +305,39 @@ export class Bridge {
 		const event = input?.hook_event_name;
 		if (logToFile) log(`hook ${event}${input?.tool_name ? ` ${input.tool_name}` : ""}`);
 		if (event === "SessionEnd") {
+			if (typeof input?.session_id === "string" && input.session_id !== "" && this.#session && input.session_id !== this.#session.sessionGuid) {
+				return null;
+			}
+			const previous = this.#session?.sessionGuid;
+			this.#generation += 1;
+			if (previous && isValidSessionId(previous)) this.#unlisten(sessionEndpoint(previous));
+			this.#watcher?.close();
+			this.#watcher = null;
+			this.#tail = null;
+			if (this.#permissions.size > 0) this.#lastPermissionClosedAt = Date.now();
+			this.#permissions.clear();
+			this.#activeTools.clear();
+			this.#busy = false;
+			this.#abortRequested = false;
 			this.#disconnect("session ended");
 			this.#session = null;
 			return null;
 		}
-		if (typeof input?.session_id === "string" && input.session_id !== "") await this.#bind(input);
+		// Fast-path abort on tool boundaries BEFORE awaiting transcript disk I/O (preventing hook timeout fail-open).
+		if (
+			(event === "PreToolUse" || event === "PostToolUse" || event === "PostToolUseFailure") &&
+			this.#abortRequested &&
+			(!input?.session_id || input.session_id === this.#session?.sessionGuid)
+		) {
+			const output = this.#endAborted(event);
+			if (isValidSessionId(input?.session_id)) {
+				void this.#bind(input).then(() => this.#pull()).catch(() => {});
+			} else {
+				void this.#pull();
+			}
+			return output;
+		}
+		if (isValidSessionId(input?.session_id)) await this.#bind(input);
 		await this.#pull();
 		switch (event) {
 			case "UserPromptSubmit":
@@ -219,16 +347,28 @@ export class Bridge {
 				if (typeof input.prompt === "string") for (const inputId of unwrapChannel(input.prompt).inputIds) this.#delivered(inputId, false);
 				return null;
 			case "PreToolUse":
+				if (typeof input.tool_name === "string" && input.tool_name !== "") {
+					this.#activeTools.set(input.tool_name, (this.#activeTools.get(input.tool_name) ?? 0) + 1);
+				}
 				this.#setBusy(true);
 				return this.#abortRequested ? this.#endAborted(event) : null;
 			case "PostToolUse":
 			case "PostToolUseFailure":
-				// Only this tool's prompt is settled: with parallel tool calls another may still be waiting for one.
-				this.#forgetPermission(input.tool_name);
+				// Only settle this tool's prompt when identifiable or unambiguous; parallel same-tool calls stay open.
+				this.#forgetPermission(input);
+				if (typeof input.tool_name === "string" && input.tool_name !== "") {
+					const remaining = (this.#activeTools.get(input.tool_name) ?? 0) - 1;
+					if (remaining > 0) this.#activeTools.set(input.tool_name, remaining);
+					else this.#activeTools.delete(input.tool_name);
+				}
 				return this.#abortRequested ? this.#endAborted(event) : null;
 			case "Notification":
 				// Claude is waiting for the user: whatever turn we thought was running has ended.
-				if (input.notification_type === "idle_prompt") this.#setBusy(false, this.#abortRequested ? "aborted" : "settled");
+				if (input.notification_type === "idle_prompt") {
+					const aborted = this.#abortRequested;
+					this.#abortRequested = false;
+					this.#setBusy(false, aborted ? "aborted" : "settled");
+				}
 				return null;
 			case "Stop": {
 				const aborted = this.#abortRequested;
@@ -259,16 +399,28 @@ export class Bridge {
 		return { ...output, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "The user aborted this run remotely from Toilet-Pi." } };
 	}
 
-	async #bind(input) {
-		const sessionGuid = input.session_id;
-		if (this.#session?.sessionGuid === sessionGuid) {
-			const path = input.transcript_path;
-			if (!path || (this.#session.transcriptPath && samePath(path, this.#session.transcriptPath))) return;
-			return this.#retarget(path);
+	#bind(input) {
+		const run = this.#bindQueue.then(() => this.#bindImpl(input));
+		this.#bindQueue = run.catch(() => {});
+		return run;
+	}
+
+	async #bindImpl(input) {
+		const sessionGuid = input?.session_id;
+		if (!isValidSessionId(sessionGuid)) return;
+		const validTranscriptPath = input.transcript_path ? validateTranscriptPath(input.transcript_path) : null;
+		if (input.transcript_path && validTranscriptPath === null) {
+			log(`ignoring invalid transcript path: ${input.transcript_path}`);
 		}
+		if (this.#session?.sessionGuid === sessionGuid) {
+			if (!validTranscriptPath || (this.#session.transcriptPath && samePath(validTranscriptPath, this.#session.transcriptPath))) return;
+			return this.#retargetImpl(validTranscriptPath);
+		}
+		this.#generation += 1;
+		const generation = this.#generation;
 		const previous = this.#session?.sessionGuid;
 		// Hooks can also find this bridge by session id: move that endpoint along with the session.
-		if (previous) this.#unlisten(sessionEndpoint(previous));
+		if (previous && isValidSessionId(previous)) this.#unlisten(sessionEndpoint(previous));
 		void this.#listen(sessionEndpoint(sessionGuid));
 		this.#session = { sessionGuid, transcriptPath: null, cwd: typeof input.cwd === "string" ? input.cwd : process.cwd() };
 		// A /rename title belongs to its session: start over, keeping an explicit override.
@@ -276,12 +428,17 @@ export class Bridge {
 		this.#transcript = new Transcript();
 		this.#inputs.clear();
 		this.#permissions.clear();
+		this.#activeTools.clear();
+		this.#lastPermissionClosedAt = 0;
 		this.#busy = false;
 		this.#abortRequested = false;
-		if (input.transcript_path) this.#follow(input.transcript_path);
+		this.#watcher?.close();
+		this.#watcher = null;
+		this.#tail = null;
+		if (validTranscriptPath) this.#follow(validTranscriptPath);
 		// Catch up silently: the hello carries the history.
-		await this.#pull({ silent: true });
-		log(previous ? `session changed ${previous} → ${sessionGuid}` : `session ${sessionGuid} (transcript ${input.transcript_path ?? "unknown"})`);
+		await this.#pull({ silent: true, tail: this.#tail, generation });
+		log(previous ? `session changed ${previous} → ${sessionGuid}` : `session ${sessionGuid} (transcript ${validTranscriptPath ?? "unknown"})`);
 		this.#disconnect("session changed");
 		this.#reconnectAttempt = 0;
 		await this.#connect();
@@ -296,14 +453,16 @@ export class Bridge {
 	 * since reconnecting would turn every input in flight into "unknown". What the hub hasn't seen yet is sent as
 	 * ordinary messages; messages only the bridge made (prompts, notices) keep their place by time.
 	 */
-	async #retarget(path) {
+	async #retargetImpl(path) {
 		log(`transcript is ${path}, not ${this.#session.transcriptPath ?? "known yet"}: following it`);
+		this.#generation += 1;
+		const generation = this.#generation;
 		const previous = this.#transcript.messages;
 		this.#shown = new Set(previous.map((message) => message.entryId).filter(Boolean));
 		this.#transcript = new Transcript();
 		this.#follow(path);
 		try {
-			await this.#pull({ replay: true });
+			await this.#pull({ replay: true, tail: this.#tail, generation });
 		} finally {
 			this.#shown = null;
 		}
@@ -316,15 +475,51 @@ export class Bridge {
 
 	#follow(path) {
 		this.#session.transcriptPath = path;
-		this.#tail = new Tail(path);
+		this.#tail = new Tail(path, { validatePath: (p) => validateTranscriptPath(p) !== null });
 		this.#watcher?.close();
+		this.#watcher = null;
+		this.#attachWatcher(path, this.#generation);
+	}
+
+	#attachWatcher(path, generation) {
+		if (this.#watcher !== null || this.#stopped || generation !== this.#generation) return;
 		try {
-			this.#watcher = watch(path, () => void this.#pull());
-			this.#watcher.on("error", () => {});
+			const watcher = watch(path, (eventType) => {
+				if (generation !== this.#generation) return;
+				if (eventType === "rename" && this.#watcher === watcher) {
+					this.#watcher = null;
+					try {
+						watcher.close();
+					} catch {
+						// already closed
+					}
+				}
+				this.#schedulePull();
+			});
+			watcher.on("error", () => {
+				if (this.#watcher === watcher) {
+					this.#watcher = null;
+					try {
+						watcher.close();
+					} catch {
+						// ignore
+					}
+				}
+			});
+			this.#watcher = watcher;
 		} catch {
-			// not created yet: the poll covers it
+			// not created yet: the poll covers it and re-attaches lazily once the file appears
 			this.#watcher = null;
 		}
+	}
+
+	#schedulePull() {
+		if (this.#stopped || this.#tail === null) return;
+		if (this.#pullInFlight) {
+			this.#pullDirty = true;
+			return;
+		}
+		void this.#pull();
 	}
 
 	/**
@@ -332,38 +527,71 @@ export class Bridge {
 	 * publishing (the hello carries the history). `replay` re-reads history: unseen messages are published, but
 	 * entries that signal something live (an Esc interrupt) are not acted on, since they happened earlier.
 	 */
-	#pull({ silent = false, replay = false } = {}) {
+	#pull({ silent = false, replay = false, tail = this.#tail, generation = this.#generation } = {}) {
 		this.#pulling = this.#pulling.then(async () => {
-			const tail = this.#tail;
-			if (tail === null) return;
-			const entries = await tail.read();
-			if (tail !== this.#tail) return;
-			for (const entry of entries) {
-				if (entry?.type === "custom-title" && typeof entry.customTitle === "string" && !process.env.TOILET_PI_SESSION_NAME) {
-					this.#name = entry.customTitle;
-					if (!silent) this.#emit({ type: "session_name", sessionName: this.#name });
+			if (generation !== this.#generation || tail === null || tail !== this.#tail) return;
+			this.#pullInFlight = true;
+			try {
+				if (this.#watcher === null && this.#session?.transcriptPath) {
+					this.#attachWatcher(this.#session.transcriptPath, generation);
 				}
-				for (const event of this.#transcript.apply(entry)) {
-					if (event.type === "delivered") {
-						for (const inputId of event.inputIds) this.#delivered(inputId, silent);
-						continue;
+				const prevReset = tail.resetCount;
+				const entries = await tail.read();
+				if (generation !== this.#generation || tail !== this.#tail) return;
+				if (this.#watcher === null && this.#session?.transcriptPath && tail.ino !== null) {
+					this.#attachWatcher(this.#session.transcriptPath, generation);
+				}
+				const didReset = tail.resetCount !== prevReset;
+				let dedupShown = this.#shown;
+				let restoredOwn = null;
+				const isReplay = replay || didReset;
+				if (didReset && this.#shown === null) {
+					const previous = this.#transcript.messages;
+					dedupShown = new Set(previous.map((message) => message.entryId).filter(Boolean));
+					restoredOwn = previous.filter((message) => message.entryId?.startsWith("toilet-pi-"));
+					this.#transcript = new Transcript();
+				}
+				for (const entry of entries) {
+					if (entry?.type === "custom-title" && typeof entry.customTitle === "string" && !process.env.TOILET_PI_SESSION_NAME) {
+						this.#name = entry.customTitle;
+						if (!silent) this.#emit({ type: "session_name", sessionName: this.#name });
 					}
-					if (event.type === "interrupted") {
-						// Esc in the terminal: Claude Code fires no Stop for a user interrupt.
-						if (!silent && !replay) {
-							this.#abortRequested = false;
-							this.#setBusy(false, "aborted");
+					for (const event of this.#transcript.apply(entry)) {
+						if (event.type === "delivered") {
+							for (const inputId of event.inputIds) this.#delivered(inputId, silent);
+							continue;
 						}
-						continue;
+						if (event.type === "interrupted") {
+							// Esc in the terminal: Claude Code fires no Stop for a user interrupt.
+							if (!silent && !isReplay) {
+								this.#abortRequested = false;
+								this.#setBusy(false, "aborted");
+							}
+							continue;
+						}
+						if (silent) continue;
+						if (event.type === "message") {
+							if (!dedupShown?.has(event.message.entryId)) this.#emit({ type: "message", message: event.message });
+						}
+						else if (event.type === "tool_start") {
+							if (!didReset) this.#emit({ type: "tool_start", toolCallId: event.toolCallId, toolName: event.toolName, args: event.args });
+						}
+						else if (event.type === "tool_end") {
+							if (!didReset) this.#emit({ type: "tool_end", toolCallId: event.toolCallId, toolName: event.toolName, isError: event.isError });
+						}
+						else if (event.type === "usage") this.#emit({ type: "usage", contextTokens: this.#transcript.contextTokens, costUsd: this.#transcript.costUsd });
+						else if (event.type === "model") this.#emit({ type: "model", modelId: this.#transcript.model });
 					}
-					if (silent) continue;
-					if (event.type === "message") {
-						if (!this.#shown?.has(event.message.entryId)) this.#emit({ type: "message", message: event.message });
-					}
-					else if (event.type === "tool_start") this.#emit({ type: "tool_start", toolCallId: event.toolCallId, toolName: event.toolName, args: event.args });
-					else if (event.type === "tool_end") this.#emit({ type: "tool_end", toolCallId: event.toolCallId, toolName: event.toolName, isError: event.isError });
-					else if (event.type === "usage") this.#emit({ type: "usage", contextTokens: this.#transcript.contextTokens, costUsd: this.#transcript.costUsd });
-					else if (event.type === "model") this.#emit({ type: "model", modelId: this.#transcript.model });
+				}
+				if (restoredOwn && restoredOwn.length > 0) {
+					this.#transcript.messages.push(...restoredOwn);
+					this.#transcript.messages.sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0));
+				}
+			} finally {
+				this.#pullInFlight = false;
+				if (this.#pullDirty && !this.#stopped) {
+					this.#pullDirty = false;
+					this.#schedulePull();
 				}
 			}
 		}).catch((error) => log(`transcript: ${error instanceof Error ? error.message : String(error)}`));
@@ -373,7 +601,9 @@ export class Bridge {
 	#setBusy(busy, outcome = "settled") {
 		if (!busy) {
 			// The turn is over (Stop, idle, Esc or abort), so no tool is still waiting for permission.
+			if (this.#permissions.size > 0) this.#lastPermissionClosedAt = Date.now();
 			this.#permissions.clear();
+			this.#activeTools.clear();
 			for (const [inputId, input] of this.#inputs) if (input.state === "running") this.#publish(inputId, outcome);
 		}
 		if (this.#busy === busy) return;
@@ -389,8 +619,13 @@ export class Bridge {
 		if (input === undefined || input.state === state) return;
 		input.state = state;
 		this.#emit({ type: "input_status", input: { inputId, sessionGuid: this.#session?.sessionGuid, state, updatedAt: Date.now() } });
-		if (!["submitted", "running"].includes(state) && this.#inputs.size > 1024) {
-			for (const [id, each] of this.#inputs) if (!["submitted", "running"].includes(each.state)) this.#inputs.delete(id);
+		if (state !== "submitted" && state !== "running" && this.#inputs.size > 1024) {
+			const inactive = [];
+			for (const [id, each] of this.#inputs) {
+				if (each.state !== "submitted" && each.state !== "running") inactive.push(id);
+			}
+			const toEvict = Math.ceil(inactive.length / 2);
+			for (let i = 0; i < toEvict; i++) this.#inputs.delete(inactive[i]);
 		}
 	}
 
@@ -398,6 +633,7 @@ export class Bridge {
 	#delivered(inputId, silent) {
 		const input = this.#inputs.get(inputId);
 		if (input === undefined || input.state !== "submitted") return;
+		if (input.abortOnDelivery) this.#abortRequested = true;
 		if (silent) {
 			input.state = "running";
 			return;
@@ -411,24 +647,53 @@ export class Bridge {
 		if (this.#inputs.has(inputId)) return;
 		this.#inputs.set(inputId, { state: "accepted", text, sentAt: Date.now() });
 		this.#publish(inputId, "submitted");
-		if (await this.#maybeVerdict(inputId, text)) return;
+		if (this.#maybeVerdict(inputId, text)) return;
 		if (this.#busy && mode === "prompt") {
 			this.#publish(inputId, "failed");
 			this.#emit({ type: "remote_input_failed", inputId });
 			return;
 		}
-		this.#inputs.get(inputId).sentAt = Date.now();
+		const entry = this.#inputs.get(inputId);
+		if (!entry) return;
+		entry.sentAt = Date.now();
 		this.#mcp.notify("notifications/claude/channel", { content: text, meta: { input_id: inputId } });
 	}
 
 	/** A reply to an open permission prompt answers it instead of becoming a message to Claude. */
-	async #maybeVerdict(inputId, text) {
+	#maybeVerdict(inputId, text) {
 		if (this.#permissions.size === 0) return false;
 		const match = VERDICT_RE.exec(text);
 		if (!match) return false;
-		const requestId = match[2]?.toLowerCase() ?? (this.#permissions.size === 1 ? [...this.#permissions.keys()][0] : undefined);
-		if (requestId === undefined || !this.#permissions.has(requestId)) return false;
 		const behavior = /^(y|yes|allow)$/i.test(match[1]) ? "allow" : "deny";
+		const explicitId = match[2]?.toLowerCase();
+		let requestId;
+		if (explicitId === undefined) {
+			if (this.#permissions.size > 1) {
+				const openList = [...this.#permissions.entries()]
+					.map(([id, req]) => `\`yes ${id}\` / \`no ${id}\` (${req.tool_name ?? "tool"})`)
+					.join(", ");
+				this.#notice({ role: "user", text: text.trim(), remoteInputId: inputId });
+				this.#notice({ role: "assistant", stopReason: "stop", text: `Multiple permission prompts are open. Reply with the request ID: ${openList}.` });
+				this.#publish(inputId, "running");
+				this.#publish(inputId, "settled");
+				return true;
+			}
+			const [[onlyId, onlyReq]] = this.#permissions.entries();
+			if (behavior === "allow" && this.#lastPermissionClosedAt > 0 && Date.now() - this.#lastPermissionClosedAt < PERMISSION_TOCTOU_MS) {
+				this.#notice({ role: "user", text: text.trim(), remoteInputId: inputId });
+				this.#notice({
+					role: "assistant", stopReason: "stop",
+					text: `A previous permission prompt just closed — to avoid approving the wrong ${onlyReq?.tool_name ?? "tool"} call, please confirm explicitly with \`yes ${onlyId}\` or \`no ${onlyId}\`.`,
+				});
+				this.#publish(inputId, "running");
+				this.#publish(inputId, "settled");
+				return true;
+			}
+			requestId = onlyId;
+		} else {
+			if (!this.#permissions.has(explicitId)) return false;
+			requestId = explicitId;
+		}
 		this.#notice({ role: "user", text: text.trim(), remoteInputId: inputId });
 		this.#answerPermission(requestId, behavior);
 		this.#publish(inputId, "running");
@@ -436,19 +701,47 @@ export class Bridge {
 		return true;
 	}
 
-	/** A tool finished (or failed): drop the oldest open permission prompt for that tool, if it had one. */
-	#forgetPermission(toolName) {
+	/**
+	 * A tool finished (or failed): drop its open permission prompt only when matched by `tool_use_id` or
+	 * `tool_input`, or unambiguously when at most one call of that tool is active.
+	 */
+	#forgetPermission(input) {
+		if (this.#permissions.size === 0) return;
+		const toolName = input?.tool_name;
+		const toolUseId = typeof input?.tool_use_id === "string" && input.tool_use_id !== "" ? input.tool_use_id : null;
+		if (toolUseId !== null) {
+			for (const [requestId, request] of this.#permissions) {
+				if (request.tool_use_id === toolUseId) {
+					this.#permissions.delete(requestId);
+					this.#lastPermissionClosedAt = Date.now();
+					return;
+				}
+			}
+		}
+		const matchingName = [];
 		for (const [requestId, request] of this.#permissions) {
-			if (request.tool_name === toolName) {
-				this.#permissions.delete(requestId);
+			if (request.tool_name === toolName) matchingName.push([requestId, request]);
+		}
+		if (matchingName.length === 0) return;
+		if (input?.tool_input !== undefined) {
+			const inputMatches = matchingName.filter(([, request]) => toolInputMatchesPreview(input.tool_input, request.input_preview) === true);
+			if (inputMatches.length === 1) {
+				this.#permissions.delete(inputMatches[0][0]);
+				this.#lastPermissionClosedAt = Date.now();
 				return;
 			}
 		}
+		const activeCount = this.#activeTools.get(toolName) ?? 0;
+		if (activeCount > 1 || matchingName.length > 1) return;
+		const [onlyId, onlyReq] = matchingName[0];
+		if (toolInputMatchesPreview(input?.tool_input, onlyReq.input_preview) === false) return;
+		this.#permissions.delete(onlyId);
+		this.#lastPermissionClosedAt = Date.now();
 	}
 
 	#answerPermission(requestId, behavior) {
 		const request = this.#permissions.get(requestId);
-		this.#permissions.delete(requestId);
+		if (this.#permissions.delete(requestId)) this.#lastPermissionClosedAt = Date.now();
 		this.#mcp.notify("notifications/claude/channel/permission", { request_id: requestId, behavior });
 		this.#notice({ role: "assistant", stopReason: "stop", text: `${behavior === "allow" ? "✅ Allowed" : "❌ Denied"} ${request?.tool_name ?? "tool"} (${requestId}).` });
 	}
@@ -481,12 +774,28 @@ export class Bridge {
 	/** Like pi's abort: stop the current run, leave queued input alone (Claude Code already holds it). */
 	async #abort() {
 		for (const requestId of [...this.#permissions.keys()]) this.#answerPermission(requestId, "deny");
-		if (this.#busy) this.#abortRequested = true;
+		if (this.#busy) {
+			this.#abortRequested = true;
+		} else {
+			// The channel may not have delivered the prompt yet. Don't abort an unrelated local turn.
+			const pending = [...this.#inputs.values()].find((input) => input.state === "submitted");
+			if (pending) pending.abortOnDelivery = true;
+		}
 	}
 
-	/** Terminate ends the Claude Code process, so it is only offered when the parent is verifiably Claude Code. */
+	#verifiedClaudePid() {
+		if (process.platform === "win32") return null;
+		if (this.#claudePid !== null && isClaudeCode(this.#claudePid)) return this.#claudePid;
+		if (isClaudeCode(process.ppid)) {
+			this.#claudePid = process.ppid;
+			return process.ppid;
+		}
+		return null;
+	}
+
+	/** Terminate ends the Claude Code process, so it is only offered when the target is verifiably Claude Code. */
 	#canTerminate() {
-		return isClaudeCode(process.ppid);
+		return this.#verifiedClaudePid() !== null;
 	}
 
 	/**
@@ -495,15 +804,26 @@ export class Bridge {
 	 * it. Once Claude exits, the bridge's stdin closes and it disconnects from the hub.
 	 */
 	async #terminate() {
-		if (this.#terminating) return;
+		if (this.#terminating || this.#stopped) return;
+		const targetPid = this.#verifiedClaudePid();
+		if (targetPid === null) return;
 		this.#terminating = true;
 		this.#notice({ role: "assistant", stopReason: "stop", text: "⏏ Closing this Claude Code session from Toilet-Pi. Continue it in a terminal with `claude --resume`." });
 		await this.#abort();
 		const deadline = Date.now() + TERMINATE_GRACE_MS;
-		while (this.#busy && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 200));
-		log(`terminate: sending SIGTERM to Claude process ${process.ppid}`);
+		while (this.#busy && Date.now() < deadline) {
+			if (this.#stopped) return;
+			await new Promise((resolvePromise) => setTimeout(resolvePromise, 200));
+		}
+		if (this.#stopped) return;
+		if (!isClaudeCode(targetPid)) {
+			this.#terminating = false;
+			log(`terminate aborted: pid ${targetPid} is no longer Claude Code`);
+			return;
+		}
+		log(`terminate: sending SIGTERM to Claude process ${targetPid}`);
 		try {
-			process.kill(process.ppid, "SIGTERM");
+			process.kill(targetPid, "SIGTERM");
 		} catch (error) {
 			this.#terminating = false;
 			log(`terminate failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -526,9 +846,10 @@ export class Bridge {
 		if (!/^[a-km-z]{5}$/.test(requestId)) return;
 		this.#permissions.set(requestId, params);
 		const preview = String(params.input_preview ?? "").trim();
+		const fence = preview ? codeFence(preview) : "";
 		const lines = [
 			`🔐 Claude wants to use ${params.tool_name ?? "a tool"}: ${params.description ?? ""}`.trim(),
-			...(preview ? ["", "```", preview, "```"] : []),
+			...(preview ? ["", fence, preview, fence] : []),
 			"",
 			`Reply \`yes ${requestId}\` or \`no ${requestId}\`${this.#permissions.size === 1 ? " (or just yes / no)" : ""}.`,
 		];
@@ -542,10 +863,22 @@ export class Bridge {
 		// TOILET_PI_SERVER_URL from the environment. Empty (or an unsubstituted placeholder) means "not set".
 		for (const name of ["TOILET_PI_CLAUDE_CONNECT_URL", "TOILET_PI_SERVER_URL"]) {
 			const configured = process.env[name]?.trim();
-			if (configured && !configured.startsWith("${")) return buildConnectUrl(parseToiletPiInput(configured));
+			if (configured && !configured.startsWith("${")) {
+				try {
+					return buildConnectUrl(parseToiletPiInput(configured));
+				} catch (error) {
+					log(`invalid ${name}: ${redactUrlTokens(error instanceof Error ? error.message : String(error))}`);
+					return undefined;
+				}
+			}
 		}
-		const config = await readToiletPiConfig();
-		return config === null ? undefined : buildConnectUrl(config);
+		try {
+			const config = await readToiletPiConfig();
+			return config === null ? undefined : buildConnectUrl(config);
+		} catch (error) {
+			log(`invalid toilet-pi config: ${redactUrlTokens(error instanceof Error ? error.message : String(error))}`);
+			return undefined;
+		}
 	}
 
 	async #connect() {
@@ -559,7 +892,14 @@ export class Bridge {
 		}
 		log(`connecting to ${redactUrlTokens(url)}${this.#reconnectAttempt > 0 ? ` (attempt ${this.#reconnectAttempt + 1})` : ""}`);
 		this.#lastPongAt = 0;
-		const ws = this.#createSocket(url);
+		let ws;
+		try {
+			ws = this.#createSocket(url);
+		} catch (error) {
+			log(`failed to create socket: ${redactUrlTokens(error instanceof Error ? error.message : String(error))}`);
+			this.#scheduleReconnect();
+			return;
+		}
 		this.#ws = ws;
 		ws.on("open", () => {
 			if (this.#ws !== ws) return;
@@ -576,7 +916,7 @@ export class Bridge {
 			} catch {
 				return;
 			}
-			void this.#onServerMessage(message).catch((error) => log(error instanceof Error ? error.message : String(error)));
+			void this.#onServerMessage(message).catch((error) => log(redactUrlTokens(error instanceof Error ? error.message : String(error))));
 		});
 		ws.on("close", (code, reason) => {
 			if (this.#ws !== ws) return;
@@ -592,7 +932,7 @@ export class Bridge {
 			this.#scheduleReconnect(why === "replaced" ? 60_000 : undefined);
 		});
 		ws.on("error", (error) => {
-			if (this.#ws === ws) log(`socket error: ${error.message}`);
+			if (this.#ws === ws) log(`socket error: ${redactUrlTokens(error instanceof Error ? error.message : String(error))}`);
 		});
 	}
 
@@ -616,7 +956,10 @@ export class Bridge {
 		this.#reconnectTimer = setTimeout(() => {
 			this.#reconnectTimer = undefined;
 			this.#reconnectAttempt += 1;
-			void this.#connect();
+			void this.#connect().catch((error) => {
+				log(`reconnect failed: ${redactUrlTokens(error instanceof Error ? error.message : String(error))}`);
+				this.#scheduleReconnect();
+			});
 		}, ms);
 	}
 
@@ -719,7 +1062,10 @@ export class Bridge {
 			try {
 				switch (message.operation) {
 					case "send":
-						return await this.#dispatch(String(message.inputId), String(message.text ?? ""), String(message.mode ?? "prompt"));
+						if (typeof message.inputId !== "string" || message.inputId === "") {
+							return fail("invalid_request", "inputId must be a non-empty string");
+						}
+						return await this.#dispatch(message.inputId, String(message.text ?? ""), String(message.mode ?? "prompt"));
 					case "history":
 						await this.#pull();
 						return reply({ history: this.#historyPage(typeof message.since === "string" ? message.since : undefined, typeof message.last === "number" ? message.last : 100) });
@@ -740,7 +1086,8 @@ export class Bridge {
 		}
 		if (type === "input") {
 			// Web UI inputs carry no mode: queue behind a busy turn, like the interactive pi runner steers.
-			return this.#dispatch(typeof message.inputId === "string" ? message.inputId : randomUUID(), String(message.text ?? ""), "steer");
+			const inputId = typeof message.inputId === "string" && message.inputId !== "" ? message.inputId : randomUUID();
+			return this.#dispatch(inputId, String(message.text ?? ""), "steer");
 		}
 		if (type === "abort" || type === "abort_and_release") return this.#abort();
 		if (type === "terminate_session") {

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createRegistry } from "@earendil-works/pi-durable";
-import { Home, loadEnv, loadExtensions, loadSkillSection, parseEnv, selfExtension } from "../src/home.ts";
+import { Home, isBlockedEnvKey, loadEnv, loadExtensions, loadSkillSection, newest, parseEnv, selfExtension } from "../src/home.ts";
 
 let home: string;
 before(async () => {
@@ -18,25 +18,62 @@ after(async () => {
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-test(".env is parsed and loaded without overriding the environment", async () => {
-	assert.deepEqual(parseEnv('# c\nA=1\nexport B="two words"\nC=\'x#y\'\nD=plain # note\nbad line\n'), {
-		A: "1",
-		B: "two words",
-		C: "x#y",
-		D: "plain",
-	});
-	await writeFile(join(home, ".env"), "OPTCHAT_TEST_KEY=secret\nPATH=should-not-win\n");
+test(".env is parsed and loaded without overriding the environment, and rejects dangerous keys", async () => {
+	assert.deepEqual(
+		parseEnv('# c\nA=1\nexport B="two words"\nC=\'x#y\'\nD=plain # note\nE="a\\nb\\tc\\\\d\\"e"\nF="\nbad line\n'),
+		{
+			A: "1",
+			B: "two words",
+			C: "x#y",
+			D: "plain",
+			E: 'a\nb\tc\\d"e',
+			F: '"',
+		},
+	);
+	await writeFile(
+		join(home, ".env"),
+		[
+			"HOME_ENV_TEST_KEY=secret",
+			"PATH=should-not-win",
+			"NODE_OPTIONS=--require=/tmp/evil.js",
+			"NODE_EXTRA_CA_CERTS=/tmp/ca.pem",
+			"LD_PRELOAD=/tmp/evil.so",
+			"DYLD_INSERT_LIBRARIES=/tmp/evil.dylib",
+			"PATHEXT=.EVIL",
+			"COMSPEC=/bin/evil",
+			"SHELL=/bin/evil",
+			"TOILET_PI_ADMIN_TOKEN=forged",
+			"PI_CODING_AGENT_DIR=/tmp/evil",
+			"OPTCHAT_MODEL=evil/model",
+		].join("\n") + "\n",
+	);
 	const owned = new Set<string>();
-	assert.deepEqual(await loadEnv(home, owned), ["OPTCHAT_TEST_KEY"]);
-	assert.equal(process.env.OPTCHAT_TEST_KEY, "secret");
+	assert.deepEqual(await loadEnv(home, owned), ["HOME_ENV_TEST_KEY"]);
+	assert.equal(process.env.HOME_ENV_TEST_KEY, "secret");
 	assert.notEqual(process.env.PATH, "should-not-win");
+	assert.equal(process.env.TOILET_PI_ADMIN_TOKEN, undefined);
+	assert.equal(process.env.OPTCHAT_MODEL, undefined);
+	assert.equal(isBlockedEnvKey("node_options"), true);
+	assert.equal(isBlockedEnvKey("LD_LIBRARY_PATH"), true);
+	assert.equal(isBlockedEnvKey("JINA_API_KEY"), false);
 	// a reload changes what it owns and drops what is gone
-	await writeFile(join(home, ".env"), "OPTCHAT_TEST_KEY=changed\n");
-	assert.deepEqual(await loadEnv(home, owned), ["OPTCHAT_TEST_KEY"]);
-	assert.equal(process.env.OPTCHAT_TEST_KEY, "changed");
+	await writeFile(join(home, ".env"), "HOME_ENV_TEST_KEY=changed\n");
+	assert.deepEqual(await loadEnv(home, owned), ["HOME_ENV_TEST_KEY"]);
+	assert.equal(process.env.HOME_ENV_TEST_KEY, "changed");
+	// sanitizedEnv strips keys owned from .env while preserving host env
+	const reg = createRegistry();
+	const additions = new Home(home, reg, () => {});
 	await writeFile(join(home, ".env"), "");
 	await loadEnv(home, owned);
-	assert.equal(process.env.OPTCHAT_TEST_KEY, undefined);
+	assert.equal(process.env.HOME_ENV_TEST_KEY, undefined);
+	await writeFile(join(home, ".env"), "HOME_ENV_TEST_KEY=from-home\n");
+	await additions.loadEnv();
+	assert.equal(process.env.HOME_ENV_TEST_KEY, "from-home");
+	assert.equal(additions.sanitizedEnv().HOME_ENV_TEST_KEY, undefined);
+	assert.equal(additions.sanitizedEnv().PATH, process.env.PATH);
+	await writeFile(join(home, ".env"), "");
+	await additions.loadEnv();
+	assert.equal(process.env.HOME_ENV_TEST_KEY, undefined);
 });
 
 test("skills become one prompt section in pi's format", async () => {
@@ -125,4 +162,15 @@ test("a reload replaces changed extensions, removes deleted ones, and the reload
 	assert.match(text, /extensions: kit \[roll\]/);
 	assert.match(text, /broken\.ts/);
 	additions.stop();
+});
+
+test("newest() skips node_modules and does not recurse into it", async () => {
+	const extDir = join(home, "newest-test");
+	await mkdir(join(extDir, "node_modules", "pkg"), { recursive: true });
+	await writeFile(join(extDir, "index.ts"), "export default { name: 'x' };\n");
+	const before = await newest(extDir);
+	await wait(30);
+	await writeFile(join(extDir, "node_modules", "pkg", "later.js"), "export const v = 1;\n");
+	const after = await newest(extDir);
+	assert.equal(after, before, "mtime inside node_modules must not affect newest()");
 });

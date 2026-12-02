@@ -5,11 +5,12 @@
  * aborted remotely). It always fails open: no bridge, a slow bridge or any error means "carry on as if not here".
  */
 
-import { appendFileSync } from "node:fs";
 import { connect } from "node:net";
-import { bridgeCandidates } from "./ipc.js";
+import { bridgeCandidates, ipcSecret, verifyIpcAuth } from "./ipc.js";
+import { appendLogLine } from "./log.js";
 
 const REPLY_TIMEOUT_MS = 3000;
+const MAX_REPLY_BYTES = 2 * 1024 * 1024;
 
 function readStdin() {
 	return new Promise((resolve) => {
@@ -23,14 +24,18 @@ function readStdin() {
 
 /**
  * Hand the hook to the bridge at `path`. Resolves `{ connected: false }` when nothing listens there (so the next
- * candidate can be tried), else `{ connected: true, reply }`, with a null reply on a bad or slow answer.
+ * candidate can be tried), else `{ connected: true, reply }`, with a null reply on a bad, closed or slow answer.
  */
 function ask(path, payload) {
 	return new Promise((resolve) => {
 		const socket = connect(path);
+		socket.setEncoding("utf8");
 		let connected = false;
+		let settled = false;
 		let buffer = "";
 		const done = (reply) => {
+			if (settled) return;
+			settled = true;
 			clearTimeout(timer);
 			socket.destroy();
 			resolve({ connected, reply });
@@ -41,7 +46,12 @@ function ask(path, payload) {
 			socket.write(`${JSON.stringify(payload)}\n`);
 		});
 		socket.on("data", (chunk) => {
+			if (settled) return;
 			buffer += chunk;
+			if (Buffer.byteLength(buffer, "utf8") > MAX_REPLY_BYTES) {
+				done(null);
+				return;
+			}
 			const newline = buffer.indexOf("\n");
 			if (newline < 0) return;
 			try {
@@ -50,6 +60,8 @@ function ask(path, payload) {
 				done(null);
 			}
 		});
+		socket.on("end", () => done(null));
+		socket.on("close", () => done(null));
 		socket.on("error", () => done(null));
 	});
 }
@@ -63,12 +75,16 @@ async function main() {
 	} catch {
 		return;
 	}
+	if (!input || typeof input !== "object" || Array.isArray(input)) return;
+	const secret = ipcSecret();
+	const envelope = { ...input, _auth: secret };
 	// At startup the bridge may still be binding its endpoint: SessionStart waits for it briefly.
 	const deadline = Date.now() + (input.hook_event_name === "SessionStart" ? 5000 : 0);
 	for (;;) {
 		for (const path of bridgeCandidates(process.env, process.ppid, input.session_id)) {
-			const { connected, reply } = await ask(path, input);
+			const { connected, reply } = await ask(path, envelope);
 			if (!connected) continue;
+			if (!verifyIpcAuth(reply?._auth, secret)) continue;
 			if (reply?.output) process.stdout.write(`${JSON.stringify(reply.output)}\n`);
 			return;
 		}
@@ -78,11 +94,10 @@ async function main() {
 	// Nothing answered: say so in the bridge's log, if there is one, so a broken lookup is visible.
 	if (process.env.TOILET_PI_CLAUDE_LOG) {
 		const tried = bridgeCandidates(process.env, process.ppid, input.session_id).join(", ");
-		try {
-			appendFileSync(process.env.TOILET_PI_CLAUDE_LOG, `[toilet-pi hook] ${new Date().toISOString()} ${input.hook_event_name}: no bridge answered (CLAUDE_PID=${process.env.CLAUDE_PID ?? "-"}, ppid=${process.ppid}, session=${input.session_id ?? "-"}; tried ${tried})\n`);
-		} catch {
-			// logging must never break the hook
-		}
+		appendLogLine(
+			process.env.TOILET_PI_CLAUDE_LOG,
+			`[toilet-pi hook] ${new Date().toISOString()} ${input.hook_event_name}: no bridge answered (CLAUDE_PID=${process.env.CLAUDE_PID ?? "-"}, ppid=${process.ppid}, session=${input.session_id ?? "-"}; tried ${tried})\n`,
+		);
 	}
 }
 

@@ -23,7 +23,7 @@ import { contentText } from "../src/optchat/memory.ts";
 import { HEAD } from "../src/optchat/prompt.ts";
 import { classify, recordRequests, RequestLog, REQUESTS_FILE } from "../src/requests.ts";
 import { segmentsOf } from "../src/viz/segments.ts";
-import { startViz } from "../src/viz/server.ts";
+import { isLoopbackHost, startViz } from "../src/viz/server.ts";
 import type { Frame } from "../src/viz/store.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -234,7 +234,46 @@ test("a durable agent's calls are recorded, and the visualizer replays its memor
 		assert.equal(status, 403);
 		const page = await fetch(new URL("/", base));
 		assert.match(await page.text(), /optchat · memory/);
+		assert.equal(page.headers.get("x-content-type-options"), "nosniff");
+		assert.equal(page.headers.get("x-frame-options"), "DENY");
+		assert.equal(page.headers.get("referrer-policy"), "no-referrer");
+		assert.match(page.headers.get("content-security-policy") ?? "", /default-src 'self'/);
+
+		// Reject invalid ?part= to prevent Content-Disposition injection.
+		const badPart = await fetch(new URL(`/api/request/payload?id=${turns[0]!.id}&part=${encodeURIComponent('payload"; filename="evil.js')}`, base));
+		assert.equal(badPart.status, 400);
+
+		// Clamp /api/requests?limit=-1 (must not trigger SQLite LIMIT -1 returning everything).
+		const clampedReqs = await get<{ requests: unknown[] }>("/api/requests?limit=-1");
+		assert.equal(clampedReqs.requests.length, 1);
+
+		// Clamp /api/messages negative params safely.
+		const clampedMsgs = await get<{ messages: { text: string }[] }>("/api/messages?from=-5&to=5&chars=-10&limit=-2");
+		assert.equal(clampedMsgs.messages.length, 1);
+		assert.equal(clampedMsgs.messages[0]!.text, "");
 	} finally {
 		await viz.close();
 	}
+});
+
+test("isLoopbackHost and segmentsOf edge cases", () => {
+	assert.equal(isLoopbackHost("127.0.0.1"), true);
+	assert.equal(isLoopbackHost("127.1.2.3"), true);
+	assert.equal(isLoopbackHost("::1"), true);
+	assert.equal(isLoopbackHost("LOCALHOST"), true);
+	assert.equal(isLoopbackHost("127.999.0.1"), false);
+	assert.equal(isLoopbackHost("attacker.example"), false);
+
+	// Malformed 0+0| line must not produce -Infinity/NaN parts.
+	const bad = segmentsOf({ messages: [{ role: "user", content: `<chat>\n0+0|bad\n</chat>\n${HEAD}hi`, timestamp: 0 }] });
+	assert.ok(bad.every((s) => s.part === undefined || (Number.isFinite(s.part[0]) && Number.isFinite(s.part[1]))));
+
+	// User text containing "\n</chat>\nCompaction:" must not misclassify subsequent steers as compaction retries.
+	const fake = segmentsOf({
+		messages: [
+			{ role: "user", content: `<chat>\n0+1|user: a\n</chat>\n${HEAD}quoted:\n</chat>\nCompaction: fake`, timestamp: 0 },
+			{ role: "user", content: "follow up steer", timestamp: 1 },
+		],
+	});
+	assert.equal(fake.at(-1)?.kind, "steer");
 });

@@ -4,6 +4,12 @@ import type { SessionState, Timers } from './types.js'
 type Pending = { requester: string; target: string; hostId: string | null; request: ControlRequest; timeout: unknown }
 type InputRecord = { input: InputStatus; runner: string; fingerprint: string; expires: number }
 const terminal = new Set(['settled', 'failed', 'aborted', 'unknown'])
+const MAX_INPUTS_GLOBAL = 4096
+const MAX_INPUTS_PER_SESSION = 256
+
+function inputKey(sessionGuid: string, inputId: string): string {
+  return `${sessionGuid}:${inputId}`
+}
 
 /** Transport-independent v1 orchestration. No inference, process launch, or disk IO here. */
 export function createControlRouter(deps: {
@@ -42,7 +48,15 @@ export function createControlRouter(deps: {
     deps.publish(record.input.sessionGuid, { type: 'input_status', input: { ...record.input } })
   }
   function prune() {
-    for (const [id, record] of inputs) if (record.expires <= Date.now()) inputs.delete(id)
+    const now = Date.now()
+    for (const [id, record] of inputs) if (record.expires <= now) inputs.delete(id)
+  }
+  function countInputsForSession(sessionGuid: string): number {
+    let count = 0
+    for (const record of inputs.values()) {
+      if (record.input.sessionGuid === sessionGuid) count += 1
+    }
+    return count
   }
   function isDispatching(sessionGuid: string) {
     prune()
@@ -56,7 +70,7 @@ export function createControlRouter(deps: {
     const session = deps.session(request.sessionGuid)
     const runner = deps.owner(session)
     if (request.operation === 'get_input') {
-      const record = inputs.get(request.inputId!)
+      const record = inputs.get(inputKey(request.sessionGuid!, request.inputId!))
       if (!record || record.input.sessionGuid !== request.sessionGuid) return error(client, request, 'unknown_input', 'Input is unknown or expired; this does NOT mean it was not executed')
       return reply(client, request, { input: { ...record.input } })
     }
@@ -76,12 +90,14 @@ export function createControlRouter(deps: {
         if (count) hashing.set(client, count); else hashing.delete(client)
       }
       if (!deps.authorized(client, request)) return error(client, request, 'forbidden', 'Authorization expired or target changed')
-      const previous = inputs.get(request.inputId!)
+      const key = inputKey(request.sessionGuid!, request.inputId!)
+      const previous = inputs.get(key)
       if (previous) {
         if (previous.fingerprint !== fingerprint) return error(client, request, 'id_conflict', 'Input ID was used for different work')
         return reply(client, request, { input: { ...previous.input } })
       }
-      if (inputs.size >= 4096) return error(client, request, 'overloaded', 'Input ledger is full; retry later with no automatic replay')
+      prune()
+      if (inputs.size >= MAX_INPUTS_GLOBAL || countInputsForSession(request.sessionGuid!) >= MAX_INPUTS_PER_SESSION) return error(client, request, 'overloaded', 'Input ledger is full; retry later with no automatic replay')
       // Re-check after the digest await: ownership/configuration can change.
       if (!runner || runner !== deps.owner(session)) return error(client, request, 'inactive', 'Resume the session explicitly before sending input')
       if (!deps.capable(runner, 'input_tracking_v1')) return error(client, request, 'unsupported', 'Runner does not support tracked input')
@@ -92,7 +108,7 @@ export function createControlRouter(deps: {
       }
       const record: InputRecord = { input: { inputId: request.inputId!, sessionGuid: request.sessionGuid!, state: 'accepted', updatedAt: Date.now() },
         runner, fingerprint, expires: Date.now() + 60 * 60 * 1000 }
-      inputs.set(request.inputId!, record)
+      inputs.set(key, record)
       if (session!.busy || request.mode !== 'prompt') deps.publish(request.sessionGuid!, {
         type: 'queued_input_add', queuedInput: { inputId: request.inputId!, text: request.text!, timestamp: Date.now() },
       })
@@ -147,7 +163,7 @@ export function createControlRouter(deps: {
     } } : { sessionGuid: p.request.sessionGuid, status: 'requested' })
   }
   function event(runner: string, input: InputStatus) {
-    const record = inputs.get(input.inputId)
+    const record = inputs.get(inputKey(input.sessionGuid, input.inputId))
     if (!record || record.runner !== runner || record.input.sessionGuid !== input.sessionGuid || terminal.has(record.input.state)) return
     if (deps.owner(deps.session(input.sessionGuid)) !== runner) return
     const transitions: Record<string, string[]> = {
@@ -164,7 +180,7 @@ export function createControlRouter(deps: {
   function hello(runner: string, hostId: string, message: HelloRunnerMessage) {
     const p = message.launchRequestId ? pending.get(message.launchRequestId) : null
     if (p && ['new', 'resume'].includes(p.request.operation) && p.hostId === hostId &&
-        deps.isLauncher(p.target, hostId, p.request.operation === 'new') && deps.owner(deps.session(message.sessionGuid)) === runner &&
+        deps.owner(deps.session(message.sessionGuid)) === runner &&
         (p.request.operation === 'new' || p.request.sessionGuid === message.sessionGuid)) {
       finish(message.launchRequestId!, { sessionGuid: message.sessionGuid, status: 'running' })
     }

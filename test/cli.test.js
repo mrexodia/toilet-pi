@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { PassThrough } from "node:stream";
 import test from "node:test";
-import { compact, resolveSession, runCli } from "../cli/main.js";
+import { compact, HELP, resolveSession, runCli, stdinText } from "../cli/main.js";
 import { ControlError, parseServerUrl, ToiletPiClient } from "../cli/client.js";
 
 const configuration = { provider: "test", modelId: "model", thinkingLevel: "high" };
@@ -128,4 +129,108 @@ test("waitInput preserves the hub error code without retrying or resending unkno
     assert.equal(calls[0].sessionGuid, "session");
     assert.equal(calls[0].inputId, "old-input");
   } finally { client.close(); }
+});
+
+test("compact strips BiDi controls and server-controlled fields cannot inject escapes", async () => {
+  assert.equal(compact("safe\u202Eevil\u2066\u2069\u200E\u200F\u061Ctext"), "safeeviltext");
+  const f = fixture();
+  f.client.overview.hosts = [{
+    hostId: "h1",
+    hostname: "box",
+    connected: true,
+    sessions: { length: "\x1b[31m99\x1b[0m" },
+  }];
+  assert.equal(await f.run(["hosts"]), 0);
+  assert.match(f.stdout, /sessions=0/);
+  assert(!f.stdout.includes("\x1b"));
+
+  const f2 = fixture();
+  f2.client.control = async () => ({
+    history: {
+      source: "runtime",
+      complete: "\x1b[31mfalse",
+      truncated: "",
+      hasMore: "\x1b[31mtrue",
+      leafId: "leaf-1",
+      nextCursor: "cur-1",
+      messages: [],
+    },
+  });
+  assert.equal(await f2.run(["history", "session-abc"]), 0);
+  assert.match(f2.stdout, /complete=true truncated=false/);
+  assert.match(f2.stdout, /more=true/);
+  assert(!f2.stdout.includes("\x1b"));
+
+  const f3 = fixture();
+  f3.client.snapshot = async () => ({
+    ...f3.client.overview.hosts[0].sessions[0],
+    configuration,
+    queuedInputs: { length: "\x1b[31m7\x1b[0m" },
+  });
+  assert.equal(await f3.run(["status", "session-abc"]), 0);
+  assert.match(f3.stdout, /Queued: 0/);
+  assert(!f3.stdout.includes("\x1b"));
+});
+
+test("invalid --server URL and credential conflicts return exit code 2", async () => {
+  const f = fixture();
+  assert.equal(await f.run(["hosts", "--server", "http://remote.test"]), 2);
+  let stderr = "";
+  const conflict = await runCli(["hosts", "--server", "https://isolated.test/"], {
+    env: { TOILET_PI_ADMIN_TOKEN: "admin-tok-1", TOILET_PI_ORCHESTRATOR_TOKEN: "orch-tok-2" },
+    out: () => {},
+    err: text => { stderr += text; },
+  });
+  assert.equal(conflict, 2);
+  assert.match(stderr, /exactly one credential/);
+  assert.match(HELP, /logout \[--server URL\]/);
+});
+
+test("stdinText respects timeout on hung piped stdin", async () => {
+  const stream = new PassThrough();
+  stream.isTTY = false;
+  await assert.rejects(stdinText(50, stream), /Timed out reading --stdin/);
+  stream.destroy();
+});
+
+test("watch counts newline bytes in 1 MiB cap, stops promptly on truncation, and guards null sub-objects", async () => {
+  const f = fixture();
+  let stopped = false;
+  let emittedAfterStop = 0;
+  f.client.watch = async (_id, onEvent, { signal } = {}) => {
+    signal?.addEventListener("abort", () => { stopped = true; });
+    onEvent({ type: "message", message: null });
+    onEvent({ type: "input_status", input: null });
+    onEvent(null);
+    const big = "a".repeat(256 * 1024);
+    for (let i = 0; i < 6; i++) {
+      if (stopped) { emittedAfterStop++; continue; }
+      const keepGoing = onEvent({ type: "message", message: { role: "assistant", text: big } });
+      if (keepGoing === false) stopped = true;
+    }
+  };
+  assert.equal(await f.run(["watch", "session-abc"]), 0);
+  assert.equal(stopped, true);
+  assert(emittedAfterStop > 0);
+  assert.match(f.stdout, /\[watch output truncated at 1 MiB\]/);
+  const lines = f.stdout.trim().split("\n");
+  // Header + null-guarded events + 3 big lines (~768 KiB) + truncation marker (4th big line exceeds 1 MiB with newline)
+  assert.equal(lines.at(-1), "[watch output truncated at 1 MiB]");
+});
+
+test("waitInput preserves specific timeout message on control timeout and wakes early on close", async () => {
+  const client = new ToiletPiClient({ serverUrl: "http://127.0.0.1:1/", orchestratorToken: "test", timeoutMs: 40 });
+  client.overview = { capabilities: ["orchestration_v1"] };
+  client.send = () => {};
+  try {
+    await assert.rejects(client.waitInput("session", "inp-timeout"), /Wait timed out for input inp-timeout; .*do not resend/);
+  } finally { client.close(); }
+
+  const client2 = new ToiletPiClient({ serverUrl: "http://127.0.0.1:1/", orchestratorToken: "test", timeoutMs: 5000 });
+  client2.overview = { capabilities: ["orchestration_v1"] };
+  client2.control = async () => ({ input: { inputId: "inp-close", state: "running" } });
+  const started = Date.now();
+  setTimeout(() => client2.close(), 25);
+  await assert.rejects(client2.waitInput("session", "inp-close"), /Client closed|Disconnected/);
+  assert(Date.now() - started < 200, "sleep should wake early when client closes");
 });

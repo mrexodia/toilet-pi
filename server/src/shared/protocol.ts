@@ -1,3 +1,5 @@
+import { MAX_HISTORY_PAGE_BYTES } from '../../../history-page.js'
+
 export type ClientRole = 'web' | 'host-supervisor' | 'interactive' | 'background'
 export type RunnerRole = 'interactive' | 'background'
 export type NoticeLevel = 'info' | 'error'
@@ -585,6 +587,13 @@ export type ServerMessage =
   | StartBackgroundSessionCommandMessage
   | SessionEventMessage
 
+const MAX_ID_LENGTH = 256
+const MAX_CAPABILITIES = 64
+const MAX_CAPABILITY_LENGTH = 128
+const MAX_MODELS = 2000
+const MAX_LEGACY_INPUT_BYTES = 512 * 1024
+const textEncoder = new TextEncoder()
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
@@ -593,8 +602,16 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0
 }
 
+function isBoundedId(value: unknown, maxLength = MAX_ID_LENGTH): value is string {
+  return isNonEmptyString(value) && value.length <= maxLength
+}
+
 function isOptionalString(value: unknown): boolean {
   return value === undefined || value === null || typeof value === 'string'
+}
+
+function isOptionalBoundedId(value: unknown, maxLength = MAX_ID_LENGTH): boolean {
+  return value === undefined || value === null || (typeof value === 'string' && value.length <= maxLength)
 }
 
 function isOptionalNumber(value: unknown): boolean {
@@ -708,7 +725,7 @@ function isSessionEvent(value: unknown): value is SessionEvent {
 function isCatalogSession(value: unknown): boolean {
   return (
     isRecord(value) &&
-    isNonEmptyString(value.sessionGuid) &&
+    isBoundedId(value.sessionGuid) &&
     isOptionalString(value.sessionFile) &&
     isOptionalString(value.sessionName) &&
     isOptionalString(value.cwd) &&
@@ -722,7 +739,7 @@ function isCatalogSession(value: unknown): boolean {
 function isSnapshotData(value: unknown): boolean {
   return (
     isRecord(value) &&
-    isNonEmptyString(value.sessionGuid) &&
+    isBoundedId(value.sessionGuid) &&
     isOptionalString(value.sessionFile) &&
     isOptionalString(value.sessionName) &&
     isOptionalString(value.cwd) &&
@@ -746,7 +763,7 @@ function parsedMessage(raw: Record<string, unknown>): ClientMessage {
 }
 
 function isInputStatus(value: unknown): value is InputStatus {
-  return isRecord(value) && isNonEmptyString(value.inputId) && isNonEmptyString(value.sessionGuid) &&
+  return isRecord(value) && isNonEmptyString(value.inputId) && isBoundedId(value.sessionGuid) &&
     INPUT_STATES.includes(value.state as InputState) && typeof value.updatedAt === 'number' && Number.isFinite(value.updatedAt)
 }
 
@@ -755,7 +772,7 @@ function isHistoryPage(value: unknown): value is HistoryPage {
     value.sanitized === true && typeof value.complete === 'boolean' && typeof value.truncated === 'boolean' &&
     typeof value.hasMore === 'boolean' && isOptionalString(value.leafId) && isOptionalString(value.nextCursor) &&
     Array.isArray(value.messages) && value.messages.length <= 1000 && value.messages.every(isSanitizedMessage) &&
-    new TextEncoder().encode(JSON.stringify(value)).length <= 1024 * 1024 + 4096
+    textEncoder.encode(JSON.stringify(value)).length <= MAX_HISTORY_PAGE_BYTES
 }
 
 export function parseClientMessage(raw: unknown): ClientMessage {
@@ -774,8 +791,8 @@ export function parseClientMessage(raw: unknown): ClientMessage {
       const allowed = typeof op === 'string' ? fields[op] : undefined
       const valid = allowed && Object.keys(raw).every(k => ['type', 'requestId', 'operation', ...allowed].includes(k)) &&
         isNonEmptyString(raw.requestId) && raw.requestId.length <= 128 &&
-        (op === 'new' ? isNonEmptyString(raw.hostId) && isNonEmptyString(raw.cwd) && raw.cwd.length <= 4096 && !raw.cwd.includes('\0') : isNonEmptyString(raw.sessionGuid)) &&
-        (op !== 'send' || (isNonEmptyString(raw.text) && new TextEncoder().encode(raw.text).length <= 50 * 1024 &&
+        (op === 'new' ? isBoundedId(raw.hostId) && isNonEmptyString(raw.cwd) && raw.cwd.length <= 4096 && !raw.cwd.includes('\0') : isBoundedId(raw.sessionGuid)) &&
+        (op !== 'send' || (isNonEmptyString(raw.text) && textEncoder.encode(raw.text).length <= 50 * 1024 &&
           ['prompt', 'steer', 'followUp'].includes(String(raw.mode)))) &&
         (!['send', 'get_input'].includes(String(op)) || (isNonEmptyString(raw.inputId) && /^[a-zA-Z0-9_-]{16,128}$/.test(raw.inputId))) &&
         (raw.runtime === undefined || raw.runtime === 'pi' || raw.runtime === 'omp') &&
@@ -787,7 +804,7 @@ export function parseClientMessage(raw: unknown): ClientMessage {
     }
     case 'control_response': {
       const valid = raw.success === true ? isRecord(raw.data) &&
-        isOptionalString(raw.data.sessionGuid) && isOptionalString(raw.data.status) &&
+        isOptionalBoundedId(raw.data.sessionGuid) && isOptionalString(raw.data.status) &&
         (raw.data.input === undefined || isInputStatus(raw.data.input)) &&
         (raw.data.history === undefined || isHistoryPage(raw.data.history)) :
         raw.success === false && isRecord(raw.error) && isNonEmptyString(raw.error.code) && typeof raw.error.message === 'string'
@@ -795,7 +812,7 @@ export function parseClientMessage(raw: unknown): ClientMessage {
     }
     case 'session_request': {
       const validBase = isNonEmptyString(raw.requestId) && raw.requestId.length <= 128 &&
-        isNonEmptyString(raw.sessionGuid) && ['get_models', 'get_config', 'configure'].includes(String(raw.operation))
+        isBoundedId(raw.sessionGuid) && ['get_models', 'get_config', 'configure'].includes(String(raw.operation))
       const hasModel = raw.provider !== undefined || raw.modelId !== undefined
       const validSelection = (!hasModel || (isNonEmptyString(raw.provider) && isNonEmptyString(raw.modelId))) &&
         (raw.thinkingLevel === undefined || isThinkingLevel(raw.thinkingLevel))
@@ -809,9 +826,9 @@ export function parseClientMessage(raw: unknown): ClientMessage {
     case 'session_response': {
       const validResult = raw.success === true
         ? isRecord(raw.data) && isConfiguration(raw.data.configuration) &&
-          (raw.data.models === undefined || (Array.isArray(raw.data.models) && raw.data.models.every(isModelOption)))
+          (raw.data.models === undefined || (Array.isArray(raw.data.models) && raw.data.models.length <= MAX_MODELS && raw.data.models.every(isModelOption)))
         : raw.success === false && isRecord(raw.error) && isNonEmptyString(raw.error.code) && typeof raw.error.message === 'string'
-      return isNonEmptyString(raw.requestId) && isNonEmptyString(raw.sessionGuid) && validResult
+      return isNonEmptyString(raw.requestId) && isBoundedId(raw.sessionGuid) && validResult
         ? parsedMessage(raw)
         : invalidClientMessage(raw, messageType, 'Invalid session response')
     }
@@ -819,20 +836,24 @@ export function parseClientMessage(raw: unknown): ClientMessage {
       if (!['web', 'host-supervisor', 'interactive', 'background'].includes(String(raw.role || ''))) {
         return invalidClientMessage(raw, messageType, 'hello.role is invalid')
       }
-      if (raw.role === 'host-supervisor' && !isNonEmptyString(raw.hostId)) {
+      if (raw.role === 'host-supervisor' && !isBoundedId(raw.hostId)) {
         return invalidClientMessage(raw, messageType, 'hello.hostId must be a non-empty string')
       }
       if (
         (raw.role === 'interactive' || raw.role === 'background') &&
-        !isNonEmptyString(raw.sessionGuid)
+        !isBoundedId(raw.sessionGuid)
       ) {
         return invalidClientMessage(raw, messageType, 'hello.sessionGuid must be a non-empty string')
       }
       if (
-        (raw.capabilities !== undefined && (!Array.isArray(raw.capabilities) || !raw.capabilities.every(isNonEmptyString))) ||
+        (raw.capabilities !== undefined && (
+          !Array.isArray(raw.capabilities) ||
+          raw.capabilities.length > MAX_CAPABILITIES ||
+          !raw.capabilities.every(c => isBoundedId(c, MAX_CAPABILITY_LENGTH))
+        )) ||
         (raw.configuration !== undefined && !isConfiguration(raw.configuration)) ||
-        !isOptionalString(raw.hostId) ||
-        !isOptionalString(raw.sessionGuid) ||
+        !isOptionalBoundedId(raw.hostId) ||
+        !isOptionalBoundedId(raw.sessionGuid) ||
         !isOptionalString(raw.hostname) ||
         !isOptionalString(raw.platform) ||
         !isOptionalString(raw.launchRequestId) ||
@@ -856,53 +877,53 @@ export function parseClientMessage(raw: unknown): ClientMessage {
       return parsedMessage(raw)
     }
     case 'attach':
-      return raw.sessionGuid === null || isNonEmptyString(raw.sessionGuid)
+      return raw.sessionGuid === null || isBoundedId(raw.sessionGuid)
         ? parsedMessage(raw)
         : invalidClientMessage(raw, messageType, 'attach.sessionGuid must be a string or null')
     case 'input':
-      return isNonEmptyString(raw.sessionGuid) && typeof raw.text === 'string'
+      return isBoundedId(raw.sessionGuid) && typeof raw.text === 'string' && textEncoder.encode(raw.text).length <= MAX_LEGACY_INPUT_BYTES
         ? parsedMessage(raw)
         : invalidClientMessage(raw, messageType, 'input requires string sessionGuid and text fields')
     case 'abort':
     case 'terminate_session':
-      return isNonEmptyString(raw.sessionGuid)
+      return isBoundedId(raw.sessionGuid)
         ? parsedMessage(raw)
         : invalidClientMessage(raw, messageType, `${messageType}.sessionGuid must be a non-empty string`)
     case 'start_background_session':
-      return isNonEmptyString(raw.sessionGuid) &&
-        isOptionalString(raw.hostId) &&
+      return isBoundedId(raw.sessionGuid) &&
+        isOptionalBoundedId(raw.hostId) &&
         isOptionalString(raw.sessionFile) &&
         isOptionalString(raw.cwd) &&
         isOptionalString(raw.requestId)
         ? parsedMessage(raw)
         : invalidClientMessage(raw, messageType, 'start_background_session contains invalid fields')
     case 'create_background_session':
-      return isNonEmptyString(raw.hostId) && isNonEmptyString(raw.cwd) && isOptionalString(raw.requestId)
+      return isBoundedId(raw.hostId) && isNonEmptyString(raw.cwd) && isOptionalString(raw.requestId)
         ? parsedMessage(raw)
         : invalidClientMessage(raw, messageType, 'create_background_session requires hostId and cwd')
     case 'refresh_host_sessions':
-      return isNonEmptyString(raw.hostId)
+      return isBoundedId(raw.hostId)
         ? parsedMessage(raw)
         : invalidClientMessage(raw, messageType, 'refresh_host_sessions.hostId must be a non-empty string')
     case 'host_sessions':
-      return isNonEmptyString(raw.hostId) &&
+      return isBoundedId(raw.hostId) &&
         (raw.sessions === undefined ||
           (Array.isArray(raw.sessions) && raw.sessions.every(isCatalogSession)))
         ? parsedMessage(raw)
         : invalidClientMessage(raw, messageType, 'host_sessions contains an invalid session catalog')
     case 'session_snapshot_data':
-      return isOptionalString(raw.hostId) && isSnapshotData(raw.session)
+      return isOptionalBoundedId(raw.hostId) && isSnapshotData(raw.session)
         ? parsedMessage(raw)
         : invalidClientMessage(raw, messageType, 'session_snapshot_data.session is invalid')
     case 'session_snapshot_error':
-      return isOptionalString(raw.hostId) &&
-        isOptionalString(raw.sessionGuid) &&
+      return isOptionalBoundedId(raw.hostId) &&
+        isOptionalBoundedId(raw.sessionGuid) &&
         isOptionalString(raw.message)
         ? parsedMessage(raw)
         : invalidClientMessage(raw, messageType, 'session_snapshot_error contains invalid fields')
     case 'runner_status':
-      return isOptionalString(raw.hostId) &&
-        isOptionalString(raw.sessionGuid) &&
+      return isOptionalBoundedId(raw.hostId) &&
+        isOptionalBoundedId(raw.sessionGuid) &&
         isOptionalString(raw.requestId) &&
         isNonEmptyString(raw.status) &&
         isOptionalString(raw.error) &&
@@ -912,11 +933,11 @@ export function parseClientMessage(raw: unknown): ClientMessage {
         ? parsedMessage(raw)
         : invalidClientMessage(raw, messageType, 'runner_status contains invalid fields')
     case 'released':
-      return isOptionalString(raw.sessionGuid)
+      return isOptionalBoundedId(raw.sessionGuid)
         ? parsedMessage(raw)
         : invalidClientMessage(raw, messageType, 'released.sessionGuid is invalid')
     case 'session_event':
-      return isNonEmptyString(raw.sessionGuid) && isSessionEvent(raw.event)
+      return isBoundedId(raw.sessionGuid) && isSessionEvent(raw.event)
         ? parsedMessage(raw)
         : invalidClientMessage(raw, messageType, 'session_event contains an invalid session event')
     default:

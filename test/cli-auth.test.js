@@ -129,9 +129,88 @@ test("HTTP login rejects redirect and missing/expired cookie; extracts only the 
     assert.equal(login.cookie, "toilet-pi-admin=signed-cookie");
     assert(login.expiresAt > Date.now());
     for (const response of [new Response("private", { status: 302 }), new Response("private"),
-      new Response("private", { headers: { "Set-Cookie": "toilet-pi-admin=x; Max-Age=0" } })]) {
+      new Response("private", { headers: { "Set-Cookie": "toilet-pi-admin=x; Max-Age=0" } }),
+      new Response("private", { headers: { "Set-Cookie": "toilet-pi-admin=x; Max-Age=-10" } })]) {
       globalThis.fetch = async () => response;
       await assert.rejects(authenticateAdmin({ serverUrl: record.serverUrl, token: "private" }), e => !e.message.includes("private"));
     }
+    const dupHeaders = new Headers();
+    dupHeaders.append("Set-Cookie", "toilet-pi-admin=one; Max-Age=60");
+    dupHeaders.append("Set-Cookie", "toilet-pi-admin=two; Max-Age=60");
+    globalThis.fetch = async () => new Response("ok", { headers: dupHeaders });
+    await assert.rejects(authenticateAdmin({ serverUrl: record.serverUrl, token: "private" }), /valid admin session cookie/);
+
+    globalThis.fetch = async () => new Response("ok", { headers: { "Set-Cookie": "toilet-pi-admin=spaced; Max-Age= 120 ; HttpOnly" } });
+    const spaced = await authenticateAdmin({ serverUrl: record.serverUrl, token: "private" });
+    assert.equal(spaced.cookie, "toilet-pi-admin=spaced");
+    assert(spaced.expiresAt > Date.now());
   } finally { globalThis.fetch = previous; }
+});
+
+test("ephemeral session cookies from loginCookie are redacted from errors and CLI stderr", async () => {
+  const previous = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response("ok", {
+      headers: { "Set-Cookie": "toilet-pi-admin=ephemeral.secret.cookie; Max-Age=60; HttpOnly" },
+    });
+    const secrets = [];
+    const client = new ToiletPiClient({
+      serverUrl: record.serverUrl,
+      token: "admin-secret",
+      onSecret: secret => secrets.push(secret),
+    });
+    const cookie = await client.loginCookie();
+    assert.equal(cookie, "toilet-pi-admin=ephemeral.secret.cookie");
+    assert(secrets.includes("ephemeral.secret.cookie"));
+    assert.equal(client.redact("server echoed toilet-pi-admin=ephemeral.secret.cookie and ephemeral.secret.cookie"),
+      "server echoed [REDACTED] and [REDACTED]");
+
+    let stderr = "";
+    const exit = await runCli(["hosts", "--server", record.serverUrl], {
+      env: { TOILET_PI_ADMIN_TOKEN: "admin-secret" },
+      out() {},
+      err: s => { stderr += s; },
+      createClient: options => {
+        const real = new ToiletPiClient(options);
+        return {
+          async connect() {
+            await real.loginCookie();
+            throw new Error("boom ephemeral.secret.cookie");
+          },
+          close() { real.close(); },
+        };
+      },
+    });
+    assert.equal(exit, 1);
+    assert(!stderr.includes("ephemeral.secret.cookie"));
+    assert.match(stderr, /\[REDACTED\]/);
+  } finally { globalThis.fetch = previous; }
+});
+
+test("promptLogin strips bracketed paste, ignores CSI arrows, allows non-ASCII, and survives setRawMode failure", async () => {
+  const input = new PassThrough();
+  input.isTTY = true;
+  input.isRaw = false;
+  let calls = 0;
+  input.setRawMode = value => {
+    calls++;
+    if (calls > 1) throw new Error("raw mode unavailable on restore");
+    input.isRaw = value;
+  };
+  let output = "";
+  const outputStream = { isTTY: true, write: s => { output += s; } };
+  const promise = promptLogin("Token: ", { secret: true, input, output: outputStream });
+  input.write("\x1b[200~tökén\x1b[D\x1b[A🔑\x1b[201~\r");
+  assert.equal(await promise, "tökén🔑");
+  assert.equal(output, "Token: \n");
+  input.destroy();
+
+  const badInput = new PassThrough();
+  badInput.isTTY = true;
+  badInput.isRaw = false;
+  badInput.setRawMode = () => {};
+  const badPromise = promptLogin("Token: ", { secret: true, input: badInput, output: { isTTY: true, write() {} } });
+  badInput.write("abc\u0085def\r");
+  await assert.rejects(badPromise, /control characters/);
+  badInput.destroy();
 });

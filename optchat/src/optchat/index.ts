@@ -36,6 +36,16 @@ export type OptchatOptions = {
 	readonly beforeTurn?: () => Promise<void>;
 };
 
+function isPowerOfTwo(n: number): boolean {
+	if (!Number.isSafeInteger(n) || n < 1) return false;
+	let x = n;
+	while (x > 1) {
+		if (x % 2 !== 0) return false;
+		x /= 2;
+	}
+	return true;
+}
+
 export class Optchat {
 	readonly harness: Harness;
 	readonly root: Conversation;
@@ -45,6 +55,7 @@ export class Optchat {
 	readonly #beforeTurn: (() => Promise<void>) | undefined;
 	#kicked = false;
 	#driving: Promise<void> | undefined;
+	#turnLock: Promise<void> = Promise.resolve();
 	#stops: (() => Promise<unknown>)[] = [];
 	#cancel: (() => void) | undefined;
 	#beat: NodeJS.Timeout | undefined;
@@ -83,9 +94,12 @@ export class Optchat {
 			this.#stops.push(() => doc.stop());
 		}
 		this.#beat = setInterval(() => {
-			void this.state().then((chat) => {
-				if (!idle(chat)) this.kick();
-			});
+			void this.state().then(
+				(chat) => {
+					if (!idle(chat)) this.kick();
+				},
+				(error) => this.#report(error),
+			);
 		}, 30_000);
 		this.#beat.unref();
 		this.kick();
@@ -194,23 +208,37 @@ export class Optchat {
 
 	/**
 	 * A turn: wait for the tree, freeze the view for the run, start a fresh context, and submit the message. While a run
-	 * is busy, use `steer()` instead.
+	 * is busy, use `steer()` instead. Concurrent calls are serialized so `chat.turn` and `root.reset()` never overlap.
 	 */
 	async turn(
 		text: string,
 		options: { readonly onWait?: (chat: ChatState) => void; readonly requestId?: string } = {},
 	): Promise<Submission> {
-		await this.settle(options);
-		await this.#beforeTurn?.();
-		await this.root.commit(async (tx) => {
-			const chat = await tx.doc(ChatDoc, this.root.id);
-			chat.turn = { first: chat.count, parts: chat.view.parts.map((p) => [...p] as Part), head: headOf(text), state: stateLine(this.home) };
-		}, this.#context);
-		await this.root.reset(undefined, this.#context);
-		return this.root.submit(
-			{ type: "input", content: text, whenBusy: "steer", ...(options.requestId === undefined ? {} : { requestId: options.requestId }) },
-			this.#context,
-		);
+		const prev = this.#turnLock;
+		let release!: () => void;
+		this.#turnLock = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		await prev;
+		try {
+			if (await this.busy()) throw new Error("a turn is already running; use steer() instead");
+			await this.settle(options);
+			if (await this.busy()) throw new Error("a turn is already running; use steer() instead");
+			await this.#beforeTurn?.();
+			await this.root.commit(async (tx) => {
+				const live = await tx.doc(LiveDoc, this.root.id);
+				if (live.run !== undefined) throw new Error("a turn is already running; use steer() instead");
+				const chat = await tx.doc(ChatDoc, this.root.id);
+				chat.turn = { first: chat.count, parts: chat.view.parts.map((p) => [...p] as Part), head: headOf(text), state: stateLine(this.home) };
+			}, this.#context);
+			await this.root.reset(undefined, this.#context);
+			return await this.root.submit(
+				{ type: "input", content: text, whenBusy: "steer", ...(options.requestId === undefined ? {} : { requestId: options.requestId }) },
+				this.#context,
+			);
+		} finally {
+			release();
+		}
 	}
 
 	/** A message for a running turn: it reaches the model between tool calls. */
@@ -237,7 +265,7 @@ export class Optchat {
 
 	async zoom(id: number, n = 1, at = 0): Promise<string> {
 		const chat = await this.state();
-		const ok = Number.isInteger(id) && n >= 1 && (n & (n - 1)) === 0 && id >= 0 && id % n === 0 && id + n <= chat.count;
+		const ok = Number.isSafeInteger(id) && isPowerOfTwo(n) && id >= 0 && id % n === 0 && id + n <= chat.count;
 		if (!ok) {
 			return `No line ${id}+${n}: n is a power of 2, id a multiple of n, and id+n at most ${chat.count}. The tree's roots: ${roots(chat.count).map(ref).join(", ")}.`;
 		}

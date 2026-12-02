@@ -66,4 +66,18 @@ describe('browser model picker', () => {
       f.picker.sync(true); expect(f.sent).toHaveLength(2);
     } finally { f.picker.dispose(); vi.useRealTimers(); }
   });
+  it('falls back cleanly when crypto.randomUUID is unavailable on non-HTTPS origins', () => {
+    const originalCrypto = globalThis.crypto;
+    vi.stubGlobal('crypto', {});
+    const f = fixture();
+    try {
+      f.load.click();
+      expect(f.sent).toHaveLength(1);
+      expect(typeof f.sent[0].requestId).toBe('string');
+      expect(f.sent[0].requestId.length).toBeGreaterThan(0);
+    } finally {
+      f.picker.dispose();
+      vi.stubGlobal('crypto', originalCrypto);
+    }
+  });
 });

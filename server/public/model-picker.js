@@ -1,3 +1,8 @@
+function createRequestId() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  return `req-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
 // Same correlated model-control API as the CLI. No implicit resume or retry.
 export function createModelPicker({ root, send, getSession, notify, label = null, document = root.ownerDocument }) {
   let sessionId = null;
@@ -64,7 +69,7 @@ export function createModelPicker({ root, send, getSession, notify, label = null
   }
   function request(operation, selection = {}) {
     if (pending || !sessionId || !connected) return;
-    const requestId = crypto.randomUUID();
+    const requestId = createRequestId();
     pending = { requestId, sessionGuid: sessionId, timer: setTimeout(() => {
       pending = null; models = []; renderModels(); status.textContent = "Timed out; outcome unknown. Reload models before retrying."; sync(connected);
     }, 20000) };

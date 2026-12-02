@@ -142,13 +142,13 @@ Toilet-Pi mirrors sessions open in an OpenCode terminal tab or Desktop window, i
 background tabs. With terminal tabs disabled, it mirrors the session on screen. Closing the last
 tab for a session removes it from the live list without archiving it. If a window crashes,
 its entry expires after about two minutes. Sessions launched from Toilet-Pi stay reachable without
-a local tab until archived. For Desktop tab tracking, enable the plugin in your global OpenCode config.
+a local tab until archived. To launch a new OpenCode session, select a launcher in the target directory. For Desktop tab tracking, enable the plugin in your global OpenCode config.
 
 Remote prompts are submitted
 with OpenCode's native message IDs and appear in the session as ordinary persisted user messages.
 `steer` and `follow-up` map to OpenCode's native steer and queue delivery. A remote terminate interrupts
 and archives the session; it does not delete its history. Permission prompts appear in the transcript
-and accept `yes [request-id]`, `always [request-id]`, or `no [request-id]`.
+and accept `yes <request-id>`, `always <request-id>`, or `no <request-id>`. Include the displayed ID when replying from the browser.
 
 The web transcript shows delivered prompts and completed tool output, including shell commands and
 elapsed time. CLI history and Optchat's `agent_history` read OpenCode's active session context.

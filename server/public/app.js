@@ -14,12 +14,19 @@ let currentSession = createEmptySession(null);
 let selectedProjectContext = null;
 let stickToBottom = true;
 let isAuthenticated = false;
+let authEpoch = 0;
+let authRefreshSeq = 0;
 let machineConnectToken = null;
 let isMintingMachineConnectToken = false;
+const LAUNCH_REQUEST_TIMEOUT_MS = 65_000;
+const MAX_THINKING_STATE_ENTRIES = 500;
+const MAX_EXPANDED_TOOL_KEYS = 500;
 const pendingLaunchRequests = new Map();
 const thinkingOpenStateByKey = new Map();
 const collapsedThinkingSessions = new Set();
 const expandedToolKeys = new Set();
+let lastHistoryRenderKey = null;
+let toolToggleVersion = 0;
 // Cache only completed messages; discarded history can be garbage-collected.
 const markdownByMessage = new WeakMap();
 let scheduledSessionUiFrame = null;
@@ -73,6 +80,9 @@ const killSessionBtnEl = document.getElementById("kill-session-btn");
 const noticeBarEl = document.getElementById("notice-bar");
 const messagesEl = document.getElementById("messages");
 const messagesContentEl = document.getElementById("messages-content");
+let messagesHistoryEl = document.getElementById("messages-history");
+let messagesLiveEl = document.getElementById("messages-live");
+let messagesEmptyStateEl = document.getElementById("messages-empty-state");
 const workingPlaceholderRowEl = document.getElementById("working-placeholder-row");
 const workingPlaceholderLabelEl = document.getElementById("working-placeholder-label");
 const workingPlaceholderMetaEl = document.getElementById("working-placeholder-meta");
@@ -192,12 +202,18 @@ async function requestJson(path, options = {}) {
 }
 
 async function refreshAuthState({ connectWhenAuthenticated = false, suppressNotice = false, keepCurrentOnError = false } = {}) {
+	const epoch = authEpoch;
+	const seq = ++authRefreshSeq;
+	let nextAuthenticated = isAuthenticated;
 	try {
 		const status = await requestJson(getAuthPath("/auth/status"), { method: "GET" });
-		isAuthenticated = !!status?.authenticated;
+		nextAuthenticated = !!status?.authenticated;
 	} catch {
-		if (!keepCurrentOnError) isAuthenticated = false;
+		if (!keepCurrentOnError) nextAuthenticated = false;
 	}
+
+	if (epoch !== authEpoch || seq !== authRefreshSeq) return isAuthenticated;
+	isAuthenticated = nextAuthenticated;
 
 	if (!isAuthenticated) {
 		machineConnectToken = null;
@@ -212,6 +228,7 @@ async function refreshAuthState({ connectWhenAuthenticated = false, suppressNoti
 async function loginWithAdminToken(token, { showNoticeOnSuccess = true } = {}) {
 	const normalized = String(token || "").trim();
 	if (!normalized) return false;
+	const epoch = ++authEpoch;
 
 	try {
 		await requestJson(getAuthPath("/auth/login"), {
@@ -221,6 +238,7 @@ async function loginWithAdminToken(token, { showNoticeOnSuccess = true } = {}) {
 			},
 			body: JSON.stringify({ token: normalized }),
 		});
+		if (epoch !== authEpoch) return false;
 		isAuthenticated = true;
 		resetAuthState();
 		setConnection(false, true);
@@ -228,6 +246,7 @@ async function loginWithAdminToken(token, { showNoticeOnSuccess = true } = {}) {
 		if (showNoticeOnSuccess) showNotice("Logged in", "info");
 		return true;
 	} catch (error) {
+		if (epoch !== authEpoch) return false;
 		isAuthenticated = false;
 		resetAuthState();
 		showNotice(error instanceof Error ? error.message : "Login failed", "error");
@@ -236,15 +255,20 @@ async function loginWithAdminToken(token, { showNoticeOnSuccess = true } = {}) {
 }
 
 async function logoutOfServer() {
+	const epoch = ++authEpoch;
+	let succeeded = false;
 	try {
 		await requestJson(getAuthPath("/auth/logout"), { method: "POST" });
+		succeeded = true;
 	} catch (error) {
 		showNotice(error instanceof Error ? error.message : "Logout failed", "error");
 	}
+	if (epoch !== authEpoch) return false;
 	isAuthenticated = false;
 	machineConnectToken = null;
 	resetAuthState();
 	setConnection(false, true);
+	return succeeded;
 }
 
 async function generateMachineConnectToken({ copyAfter = false } = {}) {
@@ -264,7 +288,7 @@ async function generateMachineConnectToken({ copyAfter = false } = {}) {
 			return null;
 		}
 		if (copyAfter) {
-			await copyText(`/toilet-pi ${getConnectUrl()}`);
+			await copyText(`/toilet-pi setup ${getConnectUrl()}`);
 		}
 		return machineConnectToken;
 	} catch (error) {
@@ -327,8 +351,10 @@ function connect() {
 	};
 
 	ws.onclose = async (event) => {
+		const closeEpoch = authEpoch;
 		console.warn(`toilet-pi WebSocket closed: code=${event.code} reason=${event.reason || "none"}`);
 		ws = null;
+		clearPendingLaunchRequests();
 		setConnection(false);
 		if (!opened) {
 			await refreshAuthState({
@@ -337,6 +363,7 @@ function connect() {
 				keepCurrentOnError: true,
 			});
 		}
+		if (closeEpoch !== authEpoch) return;
 		scheduleReconnect();
 	};
 
@@ -405,10 +432,11 @@ function handleMessage(message) {
 			break;
 		case "overview":
 			hosts = Array.isArray(message.hosts) ? message.hosts : [];
-			hydrateCurrentSessionFromOverview();
+			hydrateCurrentSessionFromOverview({ authoritative: true });
 			syncSelectedProjectContext();
 			updateSidebarSummary();
 			renderBrowserList();
+			renderSession();
 			updateHeader();
 			updateControls();
 			break;
@@ -421,8 +449,8 @@ function handleMessage(message) {
 				&& !currentSession.streamingThinkingText
 				&& currentSession.activeTools.length === 0;
 			currentSession = normalizeSession(message.session);
-			hydrateCurrentSessionFromOverview();
-			renderSession({ forceScroll: shouldScroll });
+			hydrateCurrentSessionFromOverview({ authoritative: false });
+			renderSession({ forceScroll: shouldScroll, forceHistory: true });
 			updateHeader();
 			updateControls();
 			break;
@@ -453,16 +481,15 @@ function handleMessage(message) {
 				? message.costUsd
 				: currentSession.costUsd ?? null;
 			currentSession.busy = !!message.busy;
-			hydrateCurrentSessionFromOverview();
+			hydrateCurrentSessionFromOverview({ authoritative: false });
 			renderSession();
 			updateHeader();
 			updateControls();
 			break;
 
 		case "control_response": {
-			const pending = pendingLaunchRequests.get(message.requestId);
+			const pending = deletePendingLaunchRequest(message.requestId);
 			if (!pending) return;
-			pendingLaunchRequests.delete(message.requestId);
 			if (!message.success || !message.data?.sessionGuid) {
 				showNotice(message.error?.message || "Launch outcome is unknown; inspect sessions before retrying", "error");
 				break;
@@ -473,9 +500,8 @@ function handleMessage(message) {
 		}
 
 		case "background_session_started": {
-			const pending = pendingLaunchRequests.get(message.requestId);
+			const pending = deletePendingLaunchRequest(message.requestId);
 			if (!pending) return;
-			pendingLaunchRequests.delete(message.requestId);
 			showNotice(`Background session started on ${pending.hostname || message.hostname || message.hostId || "unknown computer"}`, "info");
 			attachSession(message.sessionGuid, {
 				hostId: message.hostId,
@@ -490,7 +516,7 @@ function handleMessage(message) {
 			const pending = pendingLaunchRequests.get(message.requestId);
 			if (!pending) return;
 			if (message.status === "error" || message.status === "exited") {
-				pendingLaunchRequests.delete(message.requestId);
+				deletePendingLaunchRequest(message.requestId);
 				showNotice(message.error || "Failed to start background session", "error");
 			}
 			break;
@@ -717,14 +743,18 @@ function resetAuthState() {
 	currentSessionGuid = null;
 	currentSession = createEmptySession(null);
 	selectedProjectContext = null;
-	pendingLaunchRequests.clear();
+	clearPendingLaunchRequests();
+	thinkingOpenStateByKey.clear();
+	collapsedThinkingSessions.clear();
+	expandedToolKeys.clear();
+	lastHistoryRenderKey = null;
 	machineConnectToken = null;
 	resetConnection("reauth");
 	setConnection(false, true);
 	renderBrowserList();
 	updateHeader();
 	updateControls();
-	renderSession({ forceScroll: true });
+	renderSession({ forceScroll: true, forceHistory: true });
 }
 
 async function applyAuthToken(token) {
@@ -735,14 +765,11 @@ async function forgetAuthToken() {
 	return logoutOfServer();
 }
 
-async function openInstallationModal() {
+function openInstallationModal() {
 	closeAuthModal();
 	closeHeaderMenu();
 	renderInstallation();
 	bodyEl.classList.add("installation-open");
-	if (isAuthenticated && !machineConnectToken && !isMintingMachineConnectToken) {
-		await generateMachineConnectToken();
-	}
 }
 
 function closeInstallationModal() {
@@ -754,7 +781,7 @@ function openConfirmModal(message) {
 	if (confirmModalCopyEl) confirmModalCopyEl.textContent = message;
 	closeHeaderMenu();
 	bodyEl.classList.add("confirm-open");
-	requestAnimationFrame(() => confirmSubmitBtnEl?.focus());
+	requestAnimationFrame(() => confirmCancelBtnEl?.focus());
 }
 
 function closeConfirmModal() {
@@ -970,6 +997,7 @@ function makeTitleLine(className, text, meta = "") {
 function attachSession(sessionGuid, context = {}) {
 	currentSessionGuid = sessionGuid;
 	historyRenderLimit = HISTORY_RENDER_CHUNK;
+	lastHistoryRenderKey = null;
 	selectedProjectContext = context.hostId && context.cwd
 		? {
 			hostId: context.hostId,
@@ -979,16 +1007,16 @@ function attachSession(sessionGuid, context = {}) {
 		}
 		: selectedProjectContext;
 	currentSession = createEmptySession(sessionGuid);
-	hydrateCurrentSessionFromOverview();
+	hydrateCurrentSessionFromOverview({ authoritative: true });
 	renderBrowserList();
-	renderSession({ forceScroll: true });
+	renderSession({ forceScroll: true, forceHistory: true });
 	updateHeader();
 	updateControls();
 	send({ type: "attach", sessionGuid });
 	if (context.closeSidebar) closeSidebar();
 }
 
-function hydrateCurrentSessionFromOverview() {
+function hydrateCurrentSessionFromOverview({ authoritative = false } = {}) {
 	if (!currentSessionGuid) return;
 	const summary = findSessionSummary(currentSessionGuid);
 	if (!summary) return;
@@ -1001,55 +1029,125 @@ function hydrateCurrentSessionFromOverview() {
 	currentSession.contextWindowTokens = summary.contextWindowTokens ?? currentSession.contextWindowTokens;
 	currentSession.contextTokens = summary.contextTokens ?? currentSession.contextTokens;
 	currentSession.costUsd = summary.costUsd ?? currentSession.costUsd;
-	currentSession.owner = currentSession.owner ?? summary.owner ?? null;
-	currentSession.busy = currentSession.busy || !!summary.busy;
+	if (authoritative) {
+		currentSession.owner = summary.owner ?? null;
+		if (!currentSession.owner) {
+			currentSession.busy = false;
+			currentSession.streamingText = null;
+			currentSession.streamingThinkingText = null;
+			currentSession.activeTools = [];
+		} else {
+			const hasLiveActivity = !!(
+				currentSession.streamingText
+				|| currentSession.streamingThinkingText
+				|| currentSession.activeTools.length
+			);
+			currentSession.busy = !!summary.busy || hasLiveActivity;
+		}
+	}
 	selectedProjectContext = summary.cwd
 		? { hostId: summary.hostId, hostname: summary.hostname, cwd: summary.cwd, hostConnected: summary.hostConnected }
 		: selectedProjectContext;
 }
 
-function renderSession({ forceScroll = false } = {}) {
+function ensureMessageContainers() {
+	if (!messagesContentEl) return false;
+	if (!messagesHistoryEl || !messagesContentEl.contains(messagesHistoryEl)) {
+		messagesHistoryEl = document.createElement("div");
+		messagesHistoryEl.id = "messages-history";
+		messagesHistoryEl.className = "messages-history";
+		messagesContentEl.appendChild(messagesHistoryEl);
+	}
+	if (!messagesLiveEl || !messagesContentEl.contains(messagesLiveEl)) {
+		messagesLiveEl = document.createElement("div");
+		messagesLiveEl.id = "messages-live";
+		messagesLiveEl.className = "messages-live";
+		messagesContentEl.appendChild(messagesLiveEl);
+	}
+	if (!messagesEmptyStateEl || !messagesContentEl.contains(messagesEmptyStateEl)) {
+		messagesEmptyStateEl = document.createElement("div");
+		messagesEmptyStateEl.id = "messages-empty-state";
+		messagesEmptyStateEl.className = "messages-empty";
+		messagesContentEl.appendChild(messagesEmptyStateEl);
+	}
+	return true;
+}
+
+function renderSession({ forceScroll = false, forceHistory = false } = {}) {
+	if (!ensureMessageContainers()) return;
 	const shouldStick = forceScroll || stickToBottom;
-	messagesContentEl.innerHTML = "";
 
 	if (!currentSessionGuid) {
-		messagesContentEl.appendChild(renderMessagesEmpty("Select a session to watch it live, or switch to Projects to start a brand-new background session."));
+		messagesHistoryEl.replaceChildren();
+		messagesLiveEl.replaceChildren();
+		lastHistoryRenderKey = null;
+		messagesEmptyStateEl.textContent = "Select a session to watch it live, or switch to Projects to start a brand-new background session.";
+		messagesEmptyStateEl.hidden = false;
 		workingPlaceholderRowEl.hidden = true;
 		return;
 	}
 
 	const summary = findSessionSummary(currentSessionGuid);
-	const { fragments, hiddenCount, totalCount } = renderHistoryFragments(currentSession, summary);
-	if (hiddenCount > 0) messagesContentEl.appendChild(renderHistoryLoadMore(hiddenCount, totalCount));
+	const working = isSessionWorking(summary);
+	const showCollapsedLiveTurnBubble = collapseLiveTurnDetails && working;
+	const nextHistoryKey = {
+		sessionGuid: currentSessionGuid,
+		historyRef: currentSession.history,
+		historyLength: currentSession.history.length,
+		limit: historyRenderLimit,
+		collapseLiveTurnDetails,
+		collapsedLiveWorking: showCollapsedLiveTurnBubble,
+		liveTurnStart: showCollapsedLiveTurnBubble ? currentSession.liveTurnStartHistoryIndex : null,
+		toolToggleVersion,
+	};
+	const historyChanged = forceHistory
+		|| !lastHistoryRenderKey
+		|| lastHistoryRenderKey.sessionGuid !== nextHistoryKey.sessionGuid
+		|| lastHistoryRenderKey.historyRef !== nextHistoryKey.historyRef
+		|| lastHistoryRenderKey.historyLength !== nextHistoryKey.historyLength
+		|| lastHistoryRenderKey.limit !== nextHistoryKey.limit
+		|| lastHistoryRenderKey.collapseLiveTurnDetails !== nextHistoryKey.collapseLiveTurnDetails
+		|| lastHistoryRenderKey.collapsedLiveWorking !== nextHistoryKey.collapsedLiveWorking
+		|| lastHistoryRenderKey.liveTurnStart !== nextHistoryKey.liveTurnStart
+		|| lastHistoryRenderKey.toolToggleVersion !== nextHistoryKey.toolToggleVersion;
 
-	const showCollapsedLiveTurnBubble = collapseLiveTurnDetails && isSessionWorking(summary);
+	if (historyChanged) {
+		messagesHistoryEl.replaceChildren();
+		const { fragments: historyFragments, hiddenCount, totalCount } = renderHistoryFragments(currentSession, summary);
+		if (hiddenCount > 0) messagesHistoryEl.appendChild(renderHistoryLoadMore(hiddenCount, totalCount));
+		for (const fragment of historyFragments) {
+			messagesHistoryEl.appendChild(fragment);
+		}
+		lastHistoryRenderKey = nextHistoryKey;
+	}
+
+	const liveFragments = [];
 	if (showCollapsedLiveTurnBubble) {
-		fragments.push(renderCollapsedLiveTurnBubble());
+		liveFragments.push(renderCollapsedLiveTurnBubble());
 	} else {
 		for (const tool of currentSession.activeTools) {
-			fragments.push(renderActiveTool(tool));
+			liveFragments.push(renderActiveTool(tool));
 		}
 		if (currentSession.streamingText || currentSession.streamingThinkingText) {
-			fragments.push(renderAssistantStream(currentSession.streamingText, currentSession.streamingThinkingText));
+			liveFragments.push(renderAssistantStream(currentSession.streamingText, currentSession.streamingThinkingText));
 		}
 	}
 
 	for (const queuedInput of currentSession.queuedInputs) {
-		fragments.push(renderQueuedInput(queuedInput));
+		liveFragments.push(renderQueuedInput(queuedInput));
 	}
 
-	const showWorkingPlaceholder = shouldRenderWorkingPlaceholder(summary);
+	messagesLiveEl.replaceChildren(...liveFragments);
+
+	const showWorkingPlaceholder = !showCollapsedLiveTurnBubble && shouldRenderWorkingPlaceholder(summary);
 	updateWorkingPlaceholder(summary, showWorkingPlaceholder);
 	workingPlaceholderRowEl.hidden = !showWorkingPlaceholder;
 
-	if (fragments.length === 0) {
-		messagesContentEl.appendChild(renderMessagesEmpty("No messages in this session yet. Send a message to start working."));
-		return;
-	}
+	const isEmpty = messagesHistoryEl.childElementCount === 0 && messagesLiveEl.childElementCount === 0;
+	messagesEmptyStateEl.textContent = "No messages in this session yet. Send a message to start working.";
+	messagesEmptyStateEl.hidden = !isEmpty;
 
-	for (const fragment of fragments) {
-		messagesContentEl.appendChild(fragment);
-	}
+	if (isEmpty) return;
 
 	requestAnimationFrame(() => {
 		if (shouldStick) {
@@ -1439,6 +1537,7 @@ function formatCollapsedLiveToolSummary(totalCount, activeCount) {
 	if (active > 1) return `${active} tools running`;
 	if (active === 1 && total <= 1) return "1 tool running";
 	if (total === 1) return "1 tool called";
+	if (total <= 0) return "Working…";
 	return `${total} tools called`;
 }
 
@@ -1694,8 +1793,17 @@ function isToolExpanded(tool, options = {}, toolKey = "") {
 
 function toggleToolExpanded(toolKey) {
 	if (!toolKey) return;
-	if (expandedToolKeys.has(toolKey)) expandedToolKeys.delete(toolKey);
-	else expandedToolKeys.add(toolKey);
+	if (expandedToolKeys.has(toolKey)) {
+		expandedToolKeys.delete(toolKey);
+	} else {
+		expandedToolKeys.add(toolKey);
+		while (expandedToolKeys.size > MAX_EXPANDED_TOOL_KEYS) {
+			const oldest = expandedToolKeys.values().next().value;
+			if (oldest === undefined) break;
+			expandedToolKeys.delete(oldest);
+		}
+	}
+	toolToggleVersion += 1;
 	renderSession();
 }
 
@@ -1802,16 +1910,13 @@ function buildMessageElement(className, text, timestamp, status = "", thinkingTe
 	if (thinkingText && !compactLiveThinking) {
 		const thinkingEl = document.createElement("details");
 		thinkingEl.className = "thinking-block";
-		const sessionCollapsed = !!(thinkingScope && collapsedThinkingSessions.has(thinkingScope));
 		const defaultOpen = thinkingKey && thinkingOpenStateByKey.has(thinkingKey)
 			? !!thinkingOpenStateByKey.get(thinkingKey)
-			: sessionCollapsed
-				? false
-				: false;
+			: false;
 		thinkingEl.open = defaultOpen;
 		if (thinkingKey) {
 			thinkingEl.addEventListener("toggle", () => {
-				thinkingOpenStateByKey.set(thinkingKey, thinkingEl.open);
+				setThinkingOpenState(thinkingKey, thinkingEl.open);
 				if (thinkingScope) {
 					if (thinkingEl.open) collapsedThinkingSessions.delete(thinkingScope);
 					else collapsedThinkingSessions.add(thinkingScope);
@@ -1896,13 +2001,40 @@ function getThinkingScope() {
 	return currentSessionGuid ? `session:${currentSessionGuid}` : "";
 }
 
+function setThinkingOpenState(key, open) {
+	if (!key) return;
+	thinkingOpenStateByKey.delete(key);
+	thinkingOpenStateByKey.set(key, !!open);
+	while (thinkingOpenStateByKey.size > MAX_THINKING_STATE_ENTRIES) {
+		const oldest = thinkingOpenStateByKey.keys().next().value;
+		if (oldest === undefined) break;
+		thinkingOpenStateByKey.delete(oldest);
+	}
+}
+
+function hashShort(value) {
+	const str = String(value || "");
+	let hash = 0x811c9dc5;
+	for (let i = 0; i < str.length; i += 1) {
+		hash ^= str.charCodeAt(i);
+		hash = Math.imul(hash, 0x01000193);
+	}
+	return (hash >>> 0).toString(36);
+}
+
 function getThinkingKey(message) {
 	if (!message || typeof message !== "object") return "";
+	const scope = currentSessionGuid || "none";
+	if (message.entryId) return `${scope}:${message.entryId}`;
+	const text = String(message.text || "");
+	const thinking = String(message.thinkingText || "");
 	return [
+		scope,
 		message.role || "assistant",
 		message.timestamp || "",
-		message.text || "",
-		message.thinkingText || "",
+		text.length,
+		thinking.length,
+		hashShort(`${text.slice(0, 128)}\0${thinking.slice(0, 128)}`),
 	].join("|");
 }
 
@@ -2311,15 +2443,35 @@ function showNotice(message, level = "info", autoHide = true) {
 	}
 }
 
+function deletePendingLaunchRequest(requestId) {
+	const pending = pendingLaunchRequests.get(requestId);
+	if (!pending) return null;
+	if (pending.timer) clearTimeout(pending.timer);
+	pendingLaunchRequests.delete(requestId);
+	return pending;
+}
+
+function clearPendingLaunchRequests() {
+	for (const pending of pendingLaunchRequests.values()) {
+		if (pending?.timer) clearTimeout(pending.timer);
+	}
+	pendingLaunchRequests.clear();
+}
+
 function createNewBackgroundSession(context) {
 	if (!context?.hostId || !context.cwd) return;
 	const requestId = createId();
+	const timer = setTimeout(() => {
+		if (!deletePendingLaunchRequest(requestId)) return;
+		showNotice("Launch request timed out; inspect sessions before retrying", "error");
+	}, LAUNCH_REQUEST_TIMEOUT_MS);
 	pendingLaunchRequests.set(requestId, {
 		hostId: context.hostId,
 		hostname: context.hostname,
 		cwd: context.cwd,
+		timer,
 	});
-	send({
+	const sent = send({
 		type: "control_request",
 		operation: "new",
 		requestId,
@@ -2327,6 +2479,10 @@ function createNewBackgroundSession(context) {
 		hostId: context.hostId,
 		cwd: context.cwd,
 	});
+	if (!sent) {
+		deletePendingLaunchRequest(requestId);
+		showNotice("Not connected to server", "error");
+	}
 }
 
 function createId() {
@@ -2402,9 +2558,9 @@ connectionStatusEl.onkeydown = (event) => {
 authCloseBtnEl.onclick = () => closeAuthModal();
 authCancelBtnEl.onclick = () => closeAuthModal();
 authForgetBtnEl.onclick = async () => {
-	await forgetAuthToken();
+	const ok = await forgetAuthToken();
 	closeAuthModal();
-	showNotice("Logged out", "info");
+	if (ok) showNotice("Logged out", "info");
 };
 authModalScrimEl.onclick = (event) => {
 	if (event.target === authModalScrimEl) closeAuthModal();
@@ -2484,8 +2640,10 @@ abortBtnEl.onclick = () => {
 };
 
 messageInputEl.onkeydown = (event) => {
+	if (event.isComposing || event.keyCode === 229) return;
 	if (event.key === "Enter" && !event.shiftKey) {
 		event.preventDefault();
+		if (sendBtnEl.disabled) return;
 		sendBtnEl.onclick();
 	}
 };

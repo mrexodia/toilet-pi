@@ -19,6 +19,26 @@
     "access": "public"
   },
   "type": "module",
+  "files": [
+    "cli/",
+    "opencode/",
+    "toilet-pi.ts",
+    "background-launcher.js",
+    "background-worker.js",
+    "history-page.js",
+    "input-tracker.js",
+    "model-control.js",
+    "runner-runtime.js",
+    "runner-socket.js",
+    "runtime-process.js",
+    "session-scanner.js",
+    "settlement-version.js",
+    "supervisor-runtime.js",
+    "supervisor.js",
+    "toilet-pi-config.js",
+    "README.md",
+    "LICENSE"
+  ],
   "exports": {
     ".": "./opencode/index.ts",
     "./tui": "./opencode/tui.ts",

@@ -48,6 +48,16 @@ export function stateLine(home: string, now = new Date()): string {
 	return `Now: ${date}\nWorking directory: ${home} (${process.platform})\n`;
 }
 
+function isPowerOfTwo(n: number): boolean {
+	if (!Number.isSafeInteger(n) || n < 1) return false;
+	let x = n;
+	while (x > 1) {
+		if (x % 2 !== 0) return false;
+		x /= 2;
+	}
+	return true;
+}
+
 const zoomTool = defineTool({
 	name: "zoom",
 	description:
@@ -63,8 +73,8 @@ const zoomTool = defineTool({
 	execute: async (args, api, context) => {
 		const chat = (await api.snapshot(ChatDoc, api.conversationId, context)) ?? initialChat();
 		const id = Math.floor(args.id);
-		const n = Math.floor(args.n ?? 1);
-		const ok = Number.isInteger(id) && n >= 1 && (n & (n - 1)) === 0 && id >= 0 && id % n === 0 && id + n <= chat.count;
+		const n = args.n ?? 1;
+		const ok = Number.isSafeInteger(id) && isPowerOfTwo(n) && id >= 0 && id % n === 0 && id + n <= chat.count;
 		const reply = (text: string) => ({ content: [{ type: "text" as const, text }] });
 		if (!ok) {
 			const names = roots(chat.count).map(ref).join(", ");

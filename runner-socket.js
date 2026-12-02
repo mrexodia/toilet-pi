@@ -5,7 +5,7 @@ import WebSocket from "ws";
 const CONNECT_TIMEOUT_MS = 15_000;
 const PEER_MAX_AGE_MS = 5 * 60_000;
 
-/** @typedef {{ hostname: string, address: string, family: number, verifiedAt: number }} Peer */
+/** @typedef {{ protocol: string, port: string, hostname: string, address: string, family: number, verifiedAt: number }} Peer */
 
 /**
  * One factory per runner (extension or optchat). No resources are opened until it is called.
@@ -20,8 +20,8 @@ export function createRunnerSocketFactory(options) {
 	/** @type {Peer | undefined} */
 	let lastPeer;
 
-	/** @type {import('node:net').LookupFunction} */
-	const lookup = (hostname, lookupOptions, callback) => {
+	/** @returns {import('node:net').LookupFunction} */
+	const lookupFor = (protocol, port) => (hostname, lookupOptions, callback) => {
 		resolve(hostname, lookupOptions, (error, address, family) => {
 			if (!error) {
 				callback(null, address, family);
@@ -29,9 +29,15 @@ export function createRunnerSocketFactory(options) {
 			}
 			const peer = lastPeer;
 			const requestedFamily = lookupOptions.family === "IPv4" ? 4 : lookupOptions.family === "IPv6" ? 6 : lookupOptions.family;
-			// Never mask NXDOMAIN, borrow another host's address, or retain an offline peer indefinitely.
-			if (error.code === "ENOTFOUND" && peer?.hostname === hostname) lastPeer = undefined;
-			if (error.code !== "EAI_AGAIN" || !peer || peer.hostname !== hostname ||
+			const sameTarget = Boolean(
+				peer &&
+				peer.hostname === hostname &&
+				peer.protocol === protocol &&
+				peer.port === port,
+			);
+			// Never mask NXDOMAIN, borrow another host/protocol/port's address, or retain an offline peer indefinitely.
+			if (error.code === "ENOTFOUND" && sameTarget) lastPeer = undefined;
+			if (error.code !== "EAI_AGAIN" || !sameTarget ||
 				now() - peer.verifiedAt >= PEER_MAX_AGE_MS ||
 				(requestedFamily && requestedFamily !== peer.family)) {
 				callback(error, address, family);
@@ -44,15 +50,25 @@ export function createRunnerSocketFactory(options) {
 	};
 
 	return (url) => {
-		const hostname = new URL(url).hostname;
+		const parsedUrl = new URL(url);
+		const hostname = parsedUrl.hostname;
+		const protocol = parsedUrl.protocol;
+		const port = parsedUrl.port || (protocol === "wss:" ? "443" : "80");
 		// Only replace DNS lookup: the URL hostname, Host header, SNI and certificate verification stay intact.
-		const ws = new WebSocket(url, { lookup });
+		const ws = new WebSocket(url, { lookup: lookupFor(protocol, port) });
 		/** @type {Peer | undefined} */
 		let peer;
 		ws.once("upgrade", (response) => {
 			const socket = response.socket;
 			if (socket.remoteAddress && socket.remoteFamily) {
-				peer = { hostname, address: socket.remoteAddress, family: socket.remoteFamily === "IPv6" ? 6 : 4, verifiedAt: now() };
+				peer = {
+					protocol,
+					port,
+					hostname,
+					address: socket.remoteAddress,
+					family: socket.remoteFamily === "IPv6" ? 6 : 4,
+					verifiedAt: now(),
+				};
 			}
 		});
 		const rememberLivePeer = () => {

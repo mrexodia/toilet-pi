@@ -74,7 +74,7 @@ it the default:
 alias claude='claude --dangerously-load-development-channels plugin:toilet-pi@mrexodia'
 ```
 
-The bridge needs the `ws` package. Claude Code normally installs the repository's dependencies along with the
+The bridge requires **Node.js >= 22.19** and the `ws` package. Claude Code normally installs the repository's dependencies along with the
 plugin; when it hasn't, `start.js` installs `ws` once into the plugin's data directory (`${CLAUDE_PLUGIN_DATA}`, kept
 across updates). To work on the plugin from a checkout, run `npm install` there and start Claude with
 `claude --plugin-dir /path/to/toilet-pi`.

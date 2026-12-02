@@ -1,0 +1,206 @@
+import { readFileSync } from 'node:fs'
+import { describe, expect, it } from 'vitest'
+import { JSDOM } from 'jsdom'
+
+const html = readFileSync(new URL('../../public/index.html', import.meta.url), 'utf8')
+const source = readFileSync(new URL('../../public/app.js', import.meta.url), 'utf8')
+
+function createUiFixture() {
+  const dom = new JSDOM(html, { url: 'http://isolated/', runScripts: 'outside-only' })
+  const w = dom.window
+  w.matchMedia = () => ({ matches: false, addEventListener() {} })
+  w.requestAnimationFrame = (fn) => { fn(); return 1 }
+  w.createModelPicker = () => ({ receive() {}, sync() {} })
+  w.groupCollapsedHistory = (h) => h.map((message) => ({ type: 'message', message }))
+  w.renderMarkdown = (text) => text
+  w.__sent = []
+  w.__fetchCalls = []
+  w.fetch = async (url, opts) => {
+    w.__fetchCalls.push({ url, opts })
+    return { ok: true, status: 200, text: async () => '{"ok":true}' }
+  }
+  w.eval(
+    source.replace(/^import .*;\n/gm, '').replace('void initializeAuth();', '') + `
+    window.__test = {
+      setup(hostsValue, open = true) {
+        hosts = hostsValue;
+        isAuthenticated = true;
+        ws = open ? { readyState: WebSocket.OPEN, send(text) { window.__sent.push(JSON.parse(text)); }, close() {} } : null;
+        currentSessionGuid = 's1';
+        currentSession = createEmptySession('s1');
+        currentSession.owner = 'interactive';
+        updateControls();
+      },
+      handleMessage,
+      renderSession,
+      openConfirmModal,
+      openInstallationModal,
+      createNewBackgroundSession,
+      setCollapseLiveTurnDetails,
+      logoutOfServer,
+      getCurrentSession: () => currentSession,
+      getPendingLaunches: () => pendingLaunchRequests.size,
+      getThinkingKey,
+    };`,
+  )
+  return { dom, w }
+}
+
+describe('frontend UI & PWA regressions', () => {
+  it('preserves history DOM nodes while streaming updates re-render only the live container', () => {
+    const { dom, w } = createUiFixture()
+    try {
+      const host = {
+        hostId: 'h1',
+        hostname: 'box',
+        connected: true,
+        sessions: [{ sessionGuid: 's1', cwd: '/repo', owner: 'interactive', busy: true }],
+      }
+      w.__test.setup([host])
+      w.__test.handleMessage({
+        type: 'session_snapshot',
+        session: {
+          sessionGuid: 's1',
+          owner: 'interactive',
+          busy: true,
+          history: [{ role: 'assistant', text: 'Completed reply', entryId: 'e1' }],
+          streamingText: 'Stream 1',
+          activeTools: [],
+          queuedInputs: [],
+        },
+      })
+      const historyEl = w.document.getElementById('messages-history')
+      const firstHistoryNode = historyEl.firstElementChild
+      const copyBtn = firstHistoryNode.querySelector('.message-copy')
+      copyBtn.classList.add('copied')
+
+      // Streaming update arrives and triggers renderSession
+      w.__test.handleMessage({
+        type: 'session_event',
+        sessionGuid: 's1',
+        event: { type: 'assistant_stream_update', text: 'Stream 1 + more' },
+      })
+      w.__test.renderSession()
+
+      expect(historyEl.firstElementChild).toBe(firstHistoryNode)
+      expect(copyBtn.classList.contains('copied')).toBe(true)
+      expect(w.document.getElementById('messages-live').textContent).toContain('Stream 1 + more')
+    } finally {
+      dom.window.close()
+    }
+  })
+
+  it('clears sticky owner and busy state on authoritative overview updates', () => {
+    const { dom, w } = createUiFixture()
+    try {
+      w.__test.setup([
+        {
+          hostId: 'h1',
+          hostname: 'box',
+          connected: true,
+          sessions: [{ sessionGuid: 's1', cwd: '/repo', owner: 'interactive', busy: true }],
+        },
+      ])
+      w.__test.getCurrentSession().busy = true
+      w.__test.handleMessage({
+        type: 'overview',
+        hosts: [
+          {
+            hostId: 'h1',
+            hostname: 'box',
+            connected: true,
+            sessions: [{ sessionGuid: 's1', cwd: '/repo', owner: null, busy: false }],
+          },
+        ],
+      })
+      expect(w.__test.getCurrentSession().owner).toBeNull()
+      expect(w.__test.getCurrentSession().busy).toBe(false)
+    } finally {
+      dom.window.close()
+    }
+  })
+
+  it('shows Working instead of 0 tools called and avoids duplicate working placeholder in collapsed live mode', () => {
+    const { dom, w } = createUiFixture()
+    try {
+      w.__test.setup([
+        {
+          hostId: 'h1',
+          hostname: 'box',
+          connected: true,
+          sessions: [{ sessionGuid: 's1', cwd: '/repo', owner: 'interactive', busy: true }],
+        },
+      ])
+      w.__test.getCurrentSession().busy = true
+      w.__test.setCollapseLiveTurnDetails(true)
+      const liveText = w.document.getElementById('messages-live').textContent
+      expect(liveText).toContain('Working')
+      expect(liveText).not.toContain('0 tools called')
+      expect(w.document.getElementById('working-placeholder-row').hidden).toBe(true)
+    } finally {
+      dom.window.close()
+    }
+  })
+
+  it('focuses Cancel in confirm modal, does not auto-mint on install modal, and cleans pending launch on send failure', () => {
+    const { dom, w } = createUiFixture()
+    try {
+      w.__test.setup([], false)
+      w.__test.openConfirmModal('Kill?')
+      expect(w.document.activeElement).toBe(w.document.getElementById('confirm-cancel-btn'))
+
+      w.__test.openInstallationModal()
+      expect(w.__fetchCalls).toEqual([])
+
+      w.__test.createNewBackgroundSession({ hostId: 'h1', hostname: 'box', cwd: '/repo' })
+      expect(w.__test.getPendingLaunches()).toBe(0)
+    } finally {
+      dom.window.close()
+    }
+  })
+
+  it('does not overwrite logout error notice with Logged out on failure and guards composer Enter key', async () => {
+    const { dom, w } = createUiFixture()
+    try {
+      w.__test.setup([
+        {
+          hostId: 'h1',
+          hostname: 'box',
+          connected: true,
+          sessions: [{ sessionGuid: 's1', cwd: '/repo', owner: 'interactive', busy: false }],
+        },
+      ])
+
+      // Enter key ignored when composing or send disabled
+      const input = w.document.getElementById('message-input')
+      const sendBtn = w.document.getElementById('send-btn')
+      input.value = 'hello'
+      input.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', isComposing: true }))
+      expect(w.__sent).toHaveLength(0)
+      sendBtn.disabled = true
+      input.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter' }))
+      expect(w.__sent).toHaveLength(0)
+
+      // Failed logout keeps error notice
+      w.fetch = async () => ({ ok: false, status: 500, text: async () => '{"message":"Server error"}' })
+      const forgetBtn = w.document.getElementById('auth-forget-btn')
+      await forgetBtn.onclick()
+      expect(w.document.getElementById('notice-bar').textContent).toBe('Server error')
+    } finally {
+      dom.window.close()
+    }
+  })
+
+  it('uses compact thinking keys instead of full message text', () => {
+    const { dom, w } = createUiFixture()
+    try {
+      const longText = 'X'.repeat(50000)
+      const key = w.__test.getThinkingKey({ role: 'assistant', timestamp: 123, text: longText, thinkingText: longText })
+      expect(key.length).toBeLessThan(200)
+      const entryKey = w.__test.getThinkingKey({ entryId: 'entry-42', role: 'assistant', text: longText })
+      expect(entryKey).toContain('entry-42')
+    } finally {
+      dom.window.close()
+    }
+  })
+})

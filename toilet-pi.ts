@@ -6,6 +6,7 @@ import { createModelController } from "./model-control.js";
 import { createInputTracker } from "./input-tracker.js";
 import { buildHistoryPage } from "./history-page.js";
 import { createRunnerSocketFactory } from "./runner-socket.js";
+import { detectRunnerRuntime } from "./runner-runtime.js";
 import { WebSocket } from "ws";
 import type {
   ExtensionAPI,
@@ -22,29 +23,35 @@ import {
   writeToiletPiConfig,
 } from "./toilet-pi-config.js";
 
+function parseNonNegativeIntEnv(value: string | undefined, fallback: number) {
+  const parsed = Number.parseInt(value ?? "", 10);
+  return Number.isFinite(parsed) ? Math.max(0, parsed) : fallback;
+}
+
 const HOST_ID = process.env.TOILET_PI_HOST_ID || os.hostname();
 const ROLE =
   process.env.TOILET_PI_ROLE === "background" ? "background" : "interactive";
 const REQUIRE_SERVER = ROLE === "background";
 const STATUS_WIDGET_KEY = "toilet-pi:status-bar";
-const LOG_HISTORY_MAX = Math.max(
-  0,
-  Number.parseInt(process.env.TOILET_PI_LOG_LINES || "", 10) || 4,
+const LOG_HISTORY_MAX = parseNonNegativeIntEnv(
+  process.env.TOILET_PI_LOG_LINES,
+  4,
 );
 // Once the connection is healthy and stable, hide the status bar after this
 // delay. Any new activity (connecting / disconnect / error / log) shows it again.
-const STATUS_HIDE_DELAY_MS = Math.max(
-  0,
-  Number.parseInt(process.env.TOILET_PI_STATUS_HIDE_MS || "", 10) || 4000,
+const STATUS_HIDE_DELAY_MS = parseNonNegativeIntEnv(
+  process.env.TOILET_PI_STATUS_HIDE_MS,
+  4000,
 );
 const LAUNCH_REQUEST_ID = process.env.TOILET_PI_LAUNCH_REQUEST_ID || null;
 const MAX_SERVER_TEXT_BYTES = 50 * 1024;
 const WS_PING_INTERVAL_MS = 25_000;
 const WS_PONG_TIMEOUT_MS = 10_000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
+const MAX_TRACKED_TOOL_CALLS = 256;
 const MAX_SERVER_HISTORY_BYTES = Math.max(
   1024,
-  Number.parseInt(process.env.TOILET_PI_HISTORY_BYTES || "", 10) || 4 * 1024 * 1024,
+  parseNonNegativeIntEnv(process.env.TOILET_PI_HISTORY_BYTES, 4 * 1024 * 1024),
 );
 const SERVER_TEXT_TRUNCATION_SUFFIX = "\n... (truncated for toilet-pi at 50KB)";
 
@@ -112,6 +119,8 @@ export default function (pi: ExtensionAPI) {
   let reconnectAttempt = 0;
   let connectedAt = 0;
   let lastPongAt = 0;
+  let connectGeneration = 0;
+  let lifecycleGeneration = 0;
   let shuttingDown = false;
   let releasing = false;
   let pendingAssistantAbortMessage = false;
@@ -131,7 +140,7 @@ export default function (pi: ExtensionAPI) {
   const modelController = createModelController({
     pi,
     getContext: () => ctx,
-    hasPendingInput: () => pendingRemoteInputIds.length > 0 || pendingLocalQueuedInputs.length > 0 || inputTracker.pending(),
+    hasPendingInput: () => pendingRemoteInputs.length > 0 || pendingLocalQueuedInputs.length > 0 || inputTracker.pending(),
     // Lazy import keeps older/OMP runtimes usable even when this optional API
     // is absent. Do not substitute a locally guessed capability table.
     loadThinkingLevels: async () => (await import("@earendil-works/pi-ai")).getSupportedThinkingLevels,
@@ -143,7 +152,12 @@ export default function (pi: ExtensionAPI) {
   const launchEnabled = process.env.TOILET_PI_DISABLE_LAUNCH !== "1";
   const launcher = createBackgroundLauncher({ getConnectUrl, hostId: HOST_ID,
     extensionPath: fileURLToPath(import.meta.url) });
-  const pendingRemoteInputIds: string[] = [];
+  const pendingRemoteInputs: Array<{
+    inputId: string;
+    text: string;
+    timestamp: number;
+  }> = [];
+  const pendingLocalInteractiveTexts: string[] = [];
   const pendingLocalQueuedInputs: Array<{
     inputId: string;
     text: string;
@@ -152,6 +166,16 @@ export default function (pi: ExtensionAPI) {
   const pendingToolCalls = new Map<string, ToolCallInfo>();
   const completedToolCalls = new Map<string, ToolCallInfo>();
   const lastToolUpdateTimes = new Map<string, number>();
+
+  function setBoundedMapEntry<T>(map: Map<string, T>, key: string, value: T) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > MAX_TRACKED_TOOL_CALLS) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
+  }
 
   function isOpen() {
     return ws?.readyState === WebSocket.OPEN;
@@ -192,9 +216,11 @@ export default function (pi: ExtensionAPI) {
     }
     // Only websocket errors / failures are kept in the status bar for debugging.
     if (!isError) return;
-    const time = new Date().toTimeString().slice(0, 8);
-    recentLogs.push(`${time} ${line}`);
-    if (recentLogs.length > LOG_HISTORY_MAX) recentLogs.shift();
+    if (LOG_HISTORY_MAX > 0) {
+      const time = new Date().toTimeString().slice(0, 8);
+      recentLogs.push(`${time} ${line}`);
+      while (recentLogs.length > LOG_HISTORY_MAX) recentLogs.shift();
+    }
     renderStatusBar();
   }
 
@@ -341,19 +367,24 @@ export default function (pi: ExtensionAPI) {
     return context?.sessionManager.getSessionId() || null;
   }
 
-  function resetSessionTracking(context: ExtensionContext) {
-    inputTracker.reset();
+  function resetTransientBranchState(context: ExtensionContext) {
     lastStreamText = null;
     lastThinkingText = null;
     pendingAssistantAbortMessage = false;
-    pendingRemoteInputIds.length = 0;
-    pendingLocalQueuedInputs.length = 0;
     pendingToolCalls.clear();
     completedToolCalls.clear();
     lastToolUpdateTimes.clear();
     ({ contextTokens: sessionContextTokens, costUsd: sessionCostUsd } = getSessionUsageStats(context));
     lastReportedSessionName = getSessionName(context);
     lastReportedHasPendingMessages = !!context.hasPendingMessages();
+  }
+
+  function resetSessionTracking(context: ExtensionContext) {
+    inputTracker.reset();
+    pendingRemoteInputs.length = 0;
+    pendingLocalInteractiveTexts.length = 0;
+    pendingLocalQueuedInputs.length = 0;
+    resetTransientBranchState(context);
   }
 
   async function reconnectForSessionChange() {
@@ -484,7 +515,9 @@ export default function (pi: ExtensionAPI) {
     const sessionGuid = getSessionGuid(ctx);
     if (!sessionGuid) return;
     if (sessionGuid !== currentSessionGuid) {
-      void reconnectForSessionChange();
+      reconnectForSessionChange().catch((error) => {
+        logError(`Session reconnect failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
       return;
     }
     send({
@@ -551,7 +584,20 @@ export default function (pi: ExtensionAPI) {
     }, WS_PING_INTERVAL_MS);
   }
 
+  function safeShutdownContext(context: ExtensionContext | null = ctx) {
+    if (!context || typeof context.shutdown !== "function") return;
+    try {
+      const result = context.shutdown();
+      Promise.resolve(result).catch((error) => {
+        logError(`Context shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    } catch (error) {
+      logError(`Context shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   function closeSocket(reason = "reset") {
+    connectGeneration += 1;
     clearSocketHeartbeat();
     if (!ws) return;
     const socket = ws;
@@ -576,12 +622,22 @@ export default function (pi: ExtensionAPI) {
 
     if (force) closeSocket("session changed");
 
-    connectionConfig = await loadConnectionConfig();
-    if (!ctx || shuttingDown) return;
+    const myConnectGeneration = ++connectGeneration;
+    const myLifecycleGeneration = lifecycleGeneration;
+    const loadedConfig = await loadConnectionConfig();
+    if (
+      myConnectGeneration !== connectGeneration ||
+      myLifecycleGeneration !== lifecycleGeneration ||
+      !ctx ||
+      shuttingDown
+    ) {
+      return;
+    }
+    connectionConfig = loadedConfig;
     const connectUrl = getConnectUrl();
     if (!connectUrl) {
       updateStatus("unconfigured", false);
-      if (REQUIRE_SERVER) ctx.shutdown();
+      if (REQUIRE_SERVER) safeShutdownContext(ctx);
       return;
     }
 
@@ -608,7 +664,7 @@ export default function (pi: ExtensionAPI) {
     ws = socket;
 
     socket.on("open", () => {
-      if (ws !== socket) return;
+      if (ws !== socket || shuttingDown) return;
       connectedAt = Date.now();
       startSocketHeartbeat(socket);
       updateStatus(`${ROLE}`, true);
@@ -626,31 +682,39 @@ export default function (pi: ExtensionAPI) {
       } catch {
         return;
       }
-      await handleServerMessage(message);
+      try {
+        await handleServerMessage(message);
+      } catch (error) {
+        logError(`Failed to handle server message: ${error instanceof Error ? error.message : String(error)}`);
+      }
     });
 
     socket.on("close", async (code, reason) => {
       if (ws !== socket) return;
-      ws = null;
-      clearSocketHeartbeat();
-      const connectionLifetimeMs = connectedAt ? Date.now() - connectedAt : 0;
-      connectedAt = 0;
-      if (connectionLifetimeMs >= 30_000) reconnectAttempt = 0;
-      if (shuttingDown) return;
-      const closeReason = reason.toString();
-      const detail = `disconnected (${code}${closeReason ? `: ${closeReason}` : ""})`;
-      logError(`WebSocket ${detail}; connected for ${connectionLifetimeMs}ms; last pong ${lastPongAt ? `${Date.now() - lastPongAt}ms ago` : "not received"}`);
-      updateStatus(detail, false);
-      if (closeReason === "replaced") {
-        logError("Another pi instance connected with this session ID; automatic reconnect stopped");
-        if (REQUIRE_SERVER) await shutdownBackgroundProcess("replaced");
-        return;
+      try {
+        ws = null;
+        clearSocketHeartbeat();
+        const connectionLifetimeMs = connectedAt ? Date.now() - connectedAt : 0;
+        connectedAt = 0;
+        if (connectionLifetimeMs >= 30_000) reconnectAttempt = 0;
+        if (shuttingDown) return;
+        const closeReason = reason.toString();
+        const detail = `disconnected (${code}${closeReason ? `: ${closeReason}` : ""})`;
+        logError(`WebSocket ${detail}; connected for ${connectionLifetimeMs}ms; last pong ${lastPongAt ? `${Date.now() - lastPongAt}ms ago` : "not received"}`);
+        updateStatus(detail, false);
+        if (closeReason === "replaced") {
+          logError("Another pi instance connected with this session ID; automatic reconnect stopped");
+          if (REQUIRE_SERVER) await shutdownBackgroundProcess("replaced");
+          return;
+        }
+        if (closeReason === "released" || code === 1008) {
+          if (REQUIRE_SERVER) await shutdownBackgroundProcess(closeReason || "connection rejected");
+          return;
+        }
+        scheduleReconnect();
+      } catch (error) {
+        logError(`WebSocket close handler failed: ${error instanceof Error ? error.message : String(error)}`);
       }
-      if (closeReason === "released" || code === 1008) {
-        if (REQUIRE_SERVER) await shutdownBackgroundProcess(closeReason || "connection rejected");
-        return;
-      }
-      scheduleReconnect();
     });
 
     socket.on("error", (error) => {
@@ -671,7 +735,10 @@ export default function (pi: ExtensionAPI) {
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       reconnectAttempt += 1;
-      void connect();
+      connect().catch((error) => {
+        logError(`WebSocket reconnect failed: ${error instanceof Error ? error.message : String(error)}`);
+        scheduleReconnect();
+      });
     }, delayMs);
   }
 
@@ -775,7 +842,7 @@ export default function (pi: ExtensionAPI) {
     if (!context.hasUI) return;
     const input = await context.ui.input(
       "Paste your toilet-pi machine connect URL",
-      getConnectUrl() || "wss://host/ws?token=...",
+      connectionConfig?.serverUrl || "wss://host/ws?token=...",
     );
     if (!input?.trim()) return;
     await configureToiletPi(input, context);
@@ -822,30 +889,50 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     if (message.type === "session_request") {
-      const response = await modelController.run(message);
-      send(response);
-      if (message.operation === "configure" && getSessionGuid() === message.sessionGuid) {
-        emitSessionEvent({ type: "configuration", configuration: modelController.configuration() });
+      try {
+        const response = await modelController.run(message);
+        send(response);
+        if (
+          message.operation === "configure" &&
+          getSessionGuid() === message.sessionGuid &&
+          !modelController.isConfiguring()
+        ) {
+          emitSessionEvent({ type: "configuration", configuration: modelController.configuration() });
+        }
+      } catch (error) {
+        logError(`Session request failed: ${error instanceof Error ? error.message : String(error)}`);
       }
       return;
     }
 
     if (message.type === "abort") {
-      await Promise.resolve(ctx.abort());
+      try {
+        await Promise.resolve(ctx.abort());
+      } catch (error) {
+        logError(`Abort failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
       return;
     }
 
     if (message.type === "abort_and_release") {
-      if (ROLE === "background") {
-        await abortAndRelease();
-      } else {
-        await Promise.resolve(ctx.abort());
+      try {
+        if (ROLE === "background") {
+          await abortAndRelease();
+        } else {
+          await Promise.resolve(ctx.abort());
+        }
+      } catch (error) {
+        logError(`Abort/release failed: ${error instanceof Error ? error.message : String(error)}`);
       }
       return;
     }
 
     if (message.type === "terminate_session") {
-      await terminateSession();
+      try {
+        await terminateSession();
+      } catch (error) {
+        logError(`Terminate session failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
       return;
     }
 
@@ -854,13 +941,37 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  function isExtensionCommandInput(text: string) {
-    if (!text.startsWith("/") || typeof pi.getCommands !== "function") return false;
-    const spaceIndex = text.indexOf(" ");
-    const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
-    return pi.getCommands().some(
-      (command) => command.source === "extension" && command.name === commandName,
-    );
+  function isSlashCommandInput(text: string) {
+    const trimmed = String(text || "").trimStart();
+    if (!trimmed.startsWith("/")) return false;
+    const spaceIndex = trimmed.search(/\s/);
+    const commandName = spaceIndex === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIndex);
+    if (!commandName) return false;
+    if (typeof pi.getCommands === "function") {
+      try {
+        const commands = pi.getCommands();
+        if (Array.isArray(commands)) {
+          const matched = commands.find((command) => command?.name === commandName);
+          if (matched) return true;
+        }
+      } catch {
+        // Fall through to treat slash-prefixed command as a slash command.
+      }
+    }
+    return true;
+  }
+
+  function clearStalePendingRemoteInputs(minAgeMs = 0) {
+    const now = Date.now();
+    for (let i = pendingRemoteInputs.length - 1; i >= 0; i -= 1) {
+      const entry = pendingRemoteInputs[i];
+      if (now - entry.timestamp < minAgeMs) continue;
+      pendingRemoteInputs.splice(i, 1);
+      emitSessionEvent({ type: "queued_input_remove", inputId: entry.inputId });
+    }
+    if (minAgeMs === 0) {
+      pendingLocalInteractiveTexts.length = 0;
+    }
   }
 
   async function dispatchIncomingInput(text: string, inputId: string | null = null) {
@@ -869,14 +980,17 @@ export default function (pi: ExtensionAPI) {
       emitSessionEvent({ type: "remote_input_failed", inputId });
       return;
     }
-    const isExtensionCommand = isExtensionCommandInput(text);
-    if (inputId && isExtensionCommand) {
-      // Extension commands execute without producing a user message, so there
+    const isSlashCommand = isSlashCommandInput(text);
+    const pendingEntry = inputId && !isSlashCommand
+      ? { inputId, text: normalizeText(text), timestamp: Date.now() }
+      : null;
+    if (inputId && isSlashCommand) {
+      // Slash commands execute without producing a user message, so there
       // will be no message event that can acknowledge this remote input. Remove
       // it before dispatch because the command may replace the session/runtime.
       emitSessionEvent({ type: "queued_input_remove", inputId });
-    } else if (inputId) {
-      pendingRemoteInputIds.push(inputId);
+    } else if (pendingEntry) {
+      pendingRemoteInputs.push(pendingEntry);
     }
     try {
       if (ctx.isIdle()) {
@@ -889,8 +1003,8 @@ export default function (pi: ExtensionAPI) {
       }
     } catch {
       if (inputId) {
-        const index = pendingRemoteInputIds.indexOf(inputId);
-        if (index >= 0) pendingRemoteInputIds.splice(index, 1);
+        const index = pendingRemoteInputs.findIndex((entry) => entry.inputId === inputId);
+        if (index >= 0) pendingRemoteInputs.splice(index, 1);
         emitSessionEvent({ type: "remote_input_failed", inputId });
       }
       // Best effort. If the message cannot be injected we silently ignore it.
@@ -901,8 +1015,16 @@ export default function (pi: ExtensionAPI) {
     if (!ctx || releasing) return;
     releasing = true;
     try {
-      await Promise.resolve(ctx.abort());
-      await waitUntilIdle(ctx, 5000);
+      try {
+        await Promise.resolve(ctx.abort());
+      } catch {
+        // Ignore.
+      }
+      try {
+        await waitUntilIdle(ctx, 5000);
+      } catch {
+        // Ignore.
+      }
       send({
         type: "released",
         sessionGuid: getSessionGuid(ctx),
@@ -930,8 +1052,12 @@ export default function (pi: ExtensionAPI) {
     } catch {
       // Ignore.
     }
-    await waitUntilIdle(ctx, 5000);
-    ctx.shutdown();
+    try {
+      await waitUntilIdle(ctx, 5000);
+    } catch {
+      // Ignore.
+    }
+    safeShutdownContext(ctx);
   }
 
   async function shutdownBackgroundProcess(_reason: string) {
@@ -940,6 +1066,10 @@ export default function (pi: ExtensionAPI) {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
+    }
+    if (sessionStatePoller) {
+      clearInterval(sessionStatePoller);
+      sessionStatePoller = null;
     }
     try {
       await Promise.resolve(ctx.abort());
@@ -951,14 +1081,16 @@ export default function (pi: ExtensionAPI) {
     } catch {
       // Ignore.
     }
-    ctx.shutdown();
+    safeShutdownContext(ctx);
   }
 
   function emitSessionEvent(event: Record<string, unknown>) {
     const sessionGuid = getSessionGuid(ctx);
     if (!sessionGuid) return;
     if (sessionGuid !== currentSessionGuid) {
-      void reconnectForSessionChange();
+      reconnectForSessionChange().catch((error) => {
+        logError(`Session reconnect failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
       return;
     }
     send({
@@ -980,7 +1112,14 @@ export default function (pi: ExtensionAPI) {
 
   function syncPendingMessages(force = false) {
     if (!ctx) return;
+    const isIdle = !!ctx.isIdle();
     const nextHasPendingMessages = !!ctx.hasPendingMessages();
+    if (isIdle && !nextHasPendingMessages && pendingRemoteInputs.length > 0) {
+      clearStalePendingRemoteInputs(2000);
+    }
+    if (isIdle && !nextHasPendingMessages && pendingLocalInteractiveTexts.length > 0) {
+      pendingLocalInteractiveTexts.length = 0;
+    }
     const hasStaleLocalQueue = !nextHasPendingMessages && pendingLocalQueuedInputs.length > 0;
     if (
       !force &&
@@ -1011,7 +1150,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     const hasExplicitLocalQueue = pendingLocalQueuedInputs.length > 0;
-    const hasKnownRemoteQueue = pendingRemoteInputIds.length > 0 || inputTracker.pending();
+    const hasKnownRemoteQueue = pendingRemoteInputs.length > 0 || inputTracker.pending();
     if (hasExplicitLocalQueue) {
       // queued_input_add is idempotent on the server. Re-send explicit entries
       // after reconnect so queue state is not lost while the socket was down.
@@ -1070,28 +1209,39 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("session_start", async (_event, context) => {
+    const myLifecycleGeneration = ++lifecycleGeneration;
     const previousSessionGuid = currentSessionGuid;
     ctx = context;
     currentSessionGuid = getSessionGuid(context);
     const sessionChanged = previousSessionGuid !== null && previousSessionGuid !== currentSessionGuid;
     if (sessionChanged) closeSocket("session changed");
+    let detectedSettlement = false;
     try {
-      const { VERSION } = await import("@earendil-works/pi-coding-agent");
-      supportsSettlement = settlementHandlerRegistered && supportsSettlementVersion(VERSION);
-    } catch { supportsSettlement = false; }
+      if (detectRunnerRuntime() === "pi" && settlementHandlerRegistered) {
+        const { VERSION } = await import("@earendil-works/pi-coding-agent");
+        detectedSettlement = supportsSettlementVersion(VERSION);
+      }
+    } catch {
+      detectedSettlement = false;
+    }
+    if (myLifecycleGeneration !== lifecycleGeneration || !ctx) return;
+    supportsSettlement = detectedSettlement;
     shuttingDown = false;
     resetSessionTracking(context);
     startSessionStatePolling();
-    connectionConfig = await loadConnectionConfig();
+    const loadedConfig = await loadConnectionConfig();
+    if (myLifecycleGeneration !== lifecycleGeneration || !ctx || shuttingDown) return;
+    connectionConfig = loadedConfig;
     if (connectionConfig) {
       updateStatus("connecting", false);
       const reusedConnection = !sessionChanged && isOpen();
       await connect(sessionChanged);
+      if (myLifecycleGeneration !== lifecycleGeneration || !ctx || shuttingDown) return;
       if (reusedConnection) sendHello();
       return;
     }
     updateStatus("unconfigured", false);
-    if (REQUIRE_SERVER) context.shutdown();
+    if (REQUIRE_SERVER) safeShutdownContext(context);
   });
 
   registerOptionalSessionEvent("session_switch", async (_event, context) => {
@@ -1109,6 +1259,13 @@ export default function (pi: ExtensionAPI) {
       return { action: "handled" as const };
     }
     if (event.source !== "interactive") return;
+    const normalizedLocalText = normalizeText(String(event.text || ""));
+    if (normalizedLocalText) {
+      pendingLocalInteractiveTexts.push(normalizedLocalText);
+      if (pendingLocalInteractiveTexts.length > 64) {
+        pendingLocalInteractiveTexts.shift();
+      }
+    }
     const isQueuedInput =
       event.streamingBehavior === "steer" ||
       event.streamingBehavior === "followUp" ||
@@ -1162,6 +1319,19 @@ export default function (pi: ExtensionAPI) {
       pendingAssistantAbortMessage = false;
     }
 
+    const idleAndEmpty = Boolean(ctx?.isIdle?.() && !ctx?.hasPendingMessages?.());
+    if (!supportsSettlement && idleAndEmpty) {
+      inputTracker.reconcileWithoutSettlement();
+    }
+    if (idleAndEmpty) {
+      clearStalePendingRemoteInputs(0);
+    }
+    pendingToolCalls.clear();
+    lastToolUpdateTimes.clear();
+    if (idleAndEmpty) {
+      completedToolCalls.clear();
+    }
+
     emitSessionEvent({ type: "busy", busy: false });
     lastStreamText = null;
     lastThinkingText = null;
@@ -1203,6 +1373,9 @@ export default function (pi: ExtensionAPI) {
     pi.on("session_tree", async () => {
       if (await reconnectForSessionChange()) return;
       inputTracker.invalidate();
+      if (ctx) {
+        resetTransientBranchState(ctx);
+      }
       sendHello();
     });
   } catch {
@@ -1282,8 +1455,22 @@ export default function (pi: ExtensionAPI) {
     if (message) {
       if (message.role === "user") {
         const trackedId = inputTracker.inputIdFor(event.message);
-        if (trackedId) message.remoteInputId = trackedId;
-        else if (pendingRemoteInputIds.length > 0) message.remoteInputId = pendingRemoteInputIds.shift();
+        if (trackedId) {
+          message.remoteInputId = trackedId;
+        } else {
+          const localIndex = pendingLocalInteractiveTexts.indexOf(message.text);
+          if (localIndex >= 0) {
+            pendingLocalInteractiveTexts.splice(localIndex, 1);
+          } else if (pendingRemoteInputs.length > 0) {
+            const exactIndex = pendingRemoteInputs.findIndex((entry) => entry.text === message.text);
+            const matched = exactIndex >= 0
+              ? pendingRemoteInputs.splice(exactIndex, 1)[0]
+              : pendingLocalInteractiveTexts.length === 0
+                ? pendingRemoteInputs.shift()
+                : undefined;
+            if (matched) message.remoteInputId = matched.inputId;
+          }
+        }
       }
       emitSessionEvent({ type: "message", message });
       if (message.role === "toolResult" && message.toolCallId) {
@@ -1305,7 +1492,7 @@ export default function (pi: ExtensionAPI) {
       args: sanitizeStructuredData(event.args),
       startedAt: Date.now(),
     };
-    pendingToolCalls.set(event.toolCallId, toolCall);
+    setBoundedMapEntry(pendingToolCalls, event.toolCallId, toolCall);
     emitSessionEvent({
       type: "tool_start",
       toolCallId: event.toolCallId,
@@ -1326,7 +1513,7 @@ export default function (pi: ExtensionAPI) {
       details: partial.details ?? previous?.details,
       durationMs: previous?.durationMs,
     };
-    pendingToolCalls.set(event.toolCallId, nextToolCall);
+    setBoundedMapEntry(pendingToolCalls, event.toolCallId, nextToolCall);
     const now = Date.now();
     const lastUpdate = lastToolUpdateTimes.get(event.toolCallId) || 0;
     if (now - lastUpdate < 120) return;
@@ -1349,8 +1536,9 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("tool_execution_end", async (event) => {
     const started = pendingToolCalls.get(event.toolCallId);
+    pendingToolCalls.delete(event.toolCallId);
     lastToolUpdateTimes.delete(event.toolCallId);
-    completedToolCalls.set(event.toolCallId, {
+    setBoundedMapEntry(completedToolCalls, event.toolCallId, {
       toolCallId: event.toolCallId,
       toolName: event.toolName,
       args: started?.args ?? sanitizeStructuredData((event as any).args),
@@ -1391,6 +1579,8 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("session_shutdown", async () => {
+    lifecycleGeneration += 1;
+    connectGeneration += 1;
     shuttingDown = true;
     releasing = false;
     if (reconnectTimer) {
@@ -1404,11 +1594,13 @@ export default function (pi: ExtensionAPI) {
     clearSocketHeartbeat();
     closeSocket("session shutdown");
     clearStatusBar();
+    inputTracker.reset();
     currentSessionGuid = null;
     lastStreamText = null;
     lastThinkingText = null;
     pendingAssistantAbortMessage = false;
-    pendingRemoteInputIds.length = 0;
+    pendingRemoteInputs.length = 0;
+    pendingLocalInteractiveTexts.length = 0;
     pendingLocalQueuedInputs.length = 0;
     pendingToolCalls.clear();
     completedToolCalls.clear();
@@ -1523,7 +1715,7 @@ function sanitizeMessage(
 
   if (message.role === "toolResult") {
     const toolCall = message.toolCallId
-      ? toolCalls.get(message.toolCallId) || completedToolCalls.get(message.toolCallId)
+      ? completedToolCalls.get(message.toolCallId) || toolCalls.get(message.toolCallId)
       : null;
     return {
       role: "toolResult",
@@ -1711,6 +1903,12 @@ function truncateTextForServer(
       low = mid;
     } else {
       high = mid - 1;
+    }
+  }
+  if (low > 0) {
+    const prevCode = text.charCodeAt(low - 1);
+    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+      low -= 1;
     }
   }
   return `${text.slice(0, low)}${safeSuffix}`;

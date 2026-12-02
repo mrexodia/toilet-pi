@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -7,7 +8,8 @@ import { spawn } from "node:child_process";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ToiletPiClient } from "../../cli/client.js";
-import { parseChildRuntime, readConfig, updateConfig, writeConfig } from "../src/config.ts";
+import { parseChildRuntime, parseThinkingLevel, readConfig, updateConfig, writeConfig } from "../src/config.ts";
+import { openAgent } from "../src/host.ts";
 import { agentsExtension } from "../src/orchestrate.ts";
 
 const main = fileURLToPath(new URL("../main.ts", import.meta.url));
@@ -103,4 +105,43 @@ test("setup saves the child runtime with flag/env precedence; invalid overrides 
 			assert.equal(await readFile(join(home, "optchat.json"), "utf8"), saved);
 		}
 	} finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("readConfig throws on corrupt JSON and updateConfig serializes concurrent atomic writes", async () => {
+	const home = await mkdtemp(join(tmpdir(), "optchat-cfg-atomic-"));
+	try {
+		assert.deepEqual(await readConfig(home), {});
+		await writeFile(join(home, "optchat.json"), "{corrupt json", "utf8");
+		await assert.rejects(readConfig(home), /invalid optchat\.json/);
+		assert.throws(() => parseThinkingLevel("turbo"), /thinking must be one of/);
+
+		await writeConfig(home, { name: "base" });
+		await Promise.all([
+			updateConfig(home, { model: "a/b" }),
+			updateConfig(home, { thinking: "high" }),
+			updateConfig(home, { compactor: "c/d" }),
+		]);
+		assert.deepEqual(await readConfig(home), { name: "base", model: "a/b", thinking: "high", compactor: "c/d" });
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("openAgent({ readonly: true }) does not create .optchat or execute extensions", async () => {
+	const home = await mkdtemp(join(tmpdir(), "optchat-readonly-"));
+	try {
+		await mkdir(join(home, "extensions"), { recursive: true });
+		await writeFile(join(home, "extensions", "boom.ts"), "throw new Error('must not run in readonly');\n", "utf8");
+		const agent = await openAgent({ home, readonly: true });
+		try {
+			const state = await agent.optchat.state();
+			assert.equal(state.count, 0);
+			assert.equal(existsSync(join(home, ".optchat")), false, "readonly open must not create .optchat/");
+			assert.equal(existsSync(join(home, "extensions", "package.json")), false, "readonly open must not write extensions/package.json");
+		} finally {
+			await agent.close();
+		}
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
 });

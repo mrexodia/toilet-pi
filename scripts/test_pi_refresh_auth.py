@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 SCRIPT = Path(__file__).with_name("pi-refresh-auth.py")
@@ -262,6 +263,43 @@ class RefreshAuthTests(unittest.TestCase):
                 result = self.run_script("--timeout", timeout)
                 self.assertEqual(result.returncode, 2)
         self.assertEqual(self.calls(), [])
+
+    def test_missing_system_root_raises_file_not_found_instead_of_key_error(self):
+        self.assertIsNone(REFRESH.windows_system32_tool("cmd.exe", env={}))
+        if os.name == "nt":
+            clean_env = {k: v for k, v in os.environ.items() if k.upper() not in ("SYSTEMROOT", "WINDIR")}
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                with self.assertRaises(FileNotFoundError):
+                    REFRESH.check_provider(str(self.pi), "openai-codex", self.agent_dir, 5)
+
+    def test_bare_pi_resolution_ignores_windows_cwd_hijack(self):
+        if os.name != "nt":
+            return
+        decoy_dir = self.root / "decoy-cwd"
+        decoy_dir.mkdir()
+        (decoy_dir / "pi.cmd").write_text("@echo off\nexit /b 99\n", encoding="utf-8")
+        previous_cwd = os.getcwd()
+        try:
+            os.chdir(decoy_dir)
+            resolved = REFRESH.resolve_pi_executable("pi", env={"PATH": str(self.bin_dir), "PATHEXT": ".CMD;.EXE"})
+            self.assertEqual(Path(resolved), self.pi)
+            not_found = REFRESH.resolve_pi_executable("pi", env={"PATH": "", "PATHEXT": ".CMD;.EXE"})
+            self.assertIsNone(not_found)
+        finally:
+            os.chdir(previous_cwd)
+
+    def test_terminate_process_tree_uses_bounded_wait_and_keyboard_interrupt_kills_child(self):
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 999999
+        fake_proc.poll.return_value = None
+        fake_proc.wait.side_effect = [KeyboardInterrupt(), subprocess.TimeoutExpired("cmd", 10)]
+        with mock.patch.object(REFRESH.subprocess, "Popen", return_value=fake_proc):
+            with mock.patch.object(REFRESH.subprocess, "run") as mock_run:
+                with self.assertRaises(KeyboardInterrupt):
+                    REFRESH.check_provider(str(self.pi), "openai-codex", self.agent_dir, 5)
+                if os.name == "nt":
+                    self.assertTrue(mock_run.called)
+        fake_proc.wait.assert_any_call(timeout=10)
 
 
 if __name__ == "__main__":

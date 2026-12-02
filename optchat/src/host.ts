@@ -3,16 +3,21 @@
  * pi-durable's coding tools, and the optchat memory on the root conversation.
  */
 
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { Context } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
 import {
+	type AgentState,
 	type Conversation,
+	type ConversationId,
 	createRegistry,
 	defineExtension,
+	type EntryId,
 	Harness,
 	type HarnessSettings,
 	type ModelRef,
@@ -21,12 +26,13 @@ import {
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools, createBashTool } from "@earendil-works/pi-durable/tools";
-import { type AgentConfig, parseChildRuntime, readConfig, updateConfig } from "./config.ts";
+import { type AgentConfig, parseChildRuntime, parseThinkingLevel, readConfig, updateConfig } from "./config.ts";
 import { Home, type Reload, selfExtension } from "./home.ts";
 import { withMemoryCache } from "./optchat/cache.ts";
 import { type ModelChoice, Optchat } from "./optchat/index.ts";
 import { agentsExtension } from "./orchestrate.ts";
 import { recordRequests, RequestLog, REQUESTS_FILE } from "./requests.ts";
+import { DurableReader } from "./viz/store.ts";
 
 export type AgentOptions = {
 	/** The agent's working directory; its memory lives in `.optchat/` under it, its settings in `optchat.json`. */
@@ -60,6 +66,8 @@ export type Agent = {
 	readonly name: string | undefined;
 	/** Change and save the home's settings, for example after the hub switches the model. */
 	saveConfig(patch: AgentConfig): Promise<AgentConfig>;
+	/** A copy of process.env with variables loaded from `<home>/.env` stripped, for child sessions. */
+	sanitizedEnv(): NodeJS.ProcessEnv;
 	/** Load the home's .env, skills and extensions again, in place. */
 	reload(): Promise<Reload>;
 	close(): Promise<void>;
@@ -69,47 +77,86 @@ const LOCK_STALE_MS = 60_000;
 const LOCK_BEAT_MS = 15_000;
 
 /**
- * One process owns a chat: an exclusive lock file in the home, refreshed while the process lives. A lock whose
- * process is gone, or that was not refreshed for a minute, is taken over.
+ * One process owns a chat: an exclusive lock file in the home, refreshed atomically while the process lives. A lock
+ * whose process is gone, or that was not refreshed for a minute, is taken over.
  */
 export async function takeLock(home: string): Promise<() => Promise<void>> {
 	const file = join(home, ".optchat", "lock");
-	const mine = JSON.stringify({ pid: process.pid, at: Date.now() });
-	for (let attempt = 0; attempt < 2; attempt++) {
+	const token = randomUUID();
+	const tmp = `${file}.${token}.tmp`;
+	const payload = () => JSON.stringify({ pid: process.pid, at: Date.now(), token });
+	for (let attempt = 0; attempt < 3; attempt++) {
 		try {
-			await writeFile(file, mine, { flag: "wx" });
+			await writeFile(file, payload(), { flag: "wx", mode: 0o600 });
 			break;
 		} catch (error) {
-			if ((error as { code?: string }).code !== "EEXIST" || attempt === 1) throw error;
-			let held: { pid?: number; at?: number } = {};
+			if ((error as { code?: string }).code !== "EEXIST" || attempt === 2) throw error;
+			let raw: string;
 			try {
-				held = JSON.parse(await readFile(file, "utf8")) as { pid?: number; at?: number };
+				raw = await readFile(file, "utf8");
+			} catch (readError) {
+				if ((readError as NodeJS.ErrnoException).code === "ENOENT") continue;
+				throw readError;
+			}
+			let held: { pid?: number; at?: number; token?: string } = {};
+			try {
+				held = JSON.parse(raw) as { pid?: number; at?: number; token?: string };
 			} catch {
-				// unreadable: stale
+				// Re-read once in case an older non-atomic writer was mid-flush.
+				await new Promise((r) => setTimeout(r, 25));
+				const retryRaw = await readFile(file, "utf8").catch(() => "");
+				if (retryRaw !== "" && retryRaw !== raw) continue;
 			}
 			let alive = false;
-			if (typeof held.pid === "number" && held.pid !== process.pid) {
+			if (typeof held.pid === "number" && Number.isInteger(held.pid) && held.pid > 0) {
 				try {
 					process.kill(held.pid, 0);
 					alive = true;
-				} catch {
-					alive = false;
+				} catch (killError) {
+					// EPERM means the process exists under another user/privilege; only ESRCH means dead.
+					alive = (killError as NodeJS.ErrnoException).code !== "ESRCH";
 				}
 			}
 			const fresh = typeof held.at === "number" && Date.now() - held.at < LOCK_STALE_MS;
 			if (alive && fresh) {
 				throw new Error(`another agent owns ${home} (process ${held.pid}); stop it first, or use another home`);
 			}
-			await unlink(file).catch(() => {});
+			// Re-verify the lock file still holds the exact stale contents before unlinking, avoiding TOCTOU takeover Races.
+			const currentRaw = await readFile(file, "utf8").catch(() => undefined);
+			if (currentRaw === raw) await unlink(file).catch(() => {});
 		}
 	}
+	let released = false;
+	let beating = false;
 	const beat = setInterval(() => {
-		void writeFile(file, JSON.stringify({ pid: process.pid, at: Date.now() })).catch(() => {});
+		if (released || beating) return;
+		beating = true;
+		void (async () => {
+			try {
+				const current = JSON.parse(await readFile(file, "utf8")) as { token?: string };
+				if (current.token !== token || released) return;
+				await writeFile(tmp, payload(), { encoding: "utf8", mode: 0o600 });
+				if (released) {
+					await unlink(tmp).catch(() => {});
+					return;
+				}
+				await rename(tmp, file);
+			} catch {
+				await unlink(tmp).catch(() => {});
+			} finally {
+				beating = false;
+			}
+		})();
 	}, LOCK_BEAT_MS);
 	beat.unref();
 	return async () => {
+		released = true;
 		clearInterval(beat);
-		await unlink(file).catch(() => {});
+		await unlink(tmp).catch(() => {});
+		try {
+			const current = JSON.parse(await readFile(file, "utf8")) as { token?: string };
+			if (current.token === token) await unlink(file).catch(() => {});
+		} catch {}
 	};
 }
 
@@ -190,24 +237,103 @@ function openRequestLog(home: string, config: AgentConfig, report: (error: unkno
 	}
 }
 
+async function openReadOnlyAgent(
+	home: string,
+	config: AgentConfig,
+	context: Context,
+	report: (error: unknown) => void,
+): Promise<Agent> {
+	const modelRuntime = await ModelRuntime.create();
+	const settings = SettingsManager.create(home);
+	const dbFile = join(home, ".optchat", "agent.sqlite");
+	const reader = existsSync(dbFile) ? new DurableReader(dbFile) : undefined;
+	const chosen = parseModel(config.model) ??
+		(settings.getDefaultProvider() && settings.getDefaultModel()
+			? { provider: settings.getDefaultProvider()!, modelId: settings.getDefaultModel()! }
+			: undefined);
+	const fallbackThinking = (config.thinking ?? settings.getDefaultThinkingLevel() ?? "medium") as ModelThinkingLevel;
+	const readOnlyError = () => new Error("readonly agent cannot mutate the store");
+	const readonlyHarness = {
+		snapshot: async (token: { definition: { kind: string; family?: true } }, _conversationId: ConversationId, keyOrContext?: unknown) => {
+			if (reader === undefined) return undefined;
+			const def = token.definition;
+			return reader.doc(def.kind, def.family ? String(keyOrContext) : undefined);
+		},
+		close: async () => {},
+	} as unknown as Harness;
+	const readonlyRoot = {
+		id: (reader?.rootConversationId() ?? 1) as ConversationId,
+		agent: async () => {
+			const stored = reader?.doc<AgentState>("pi.agent");
+			return {
+				model: stored?.model ?? chosen,
+				thinkingLevel: stored?.thinkingLevel ?? fallbackThinking,
+				instructions: stored?.instructions,
+				cwd: stored?.cwd ?? home,
+			};
+		},
+		commit: async <T>(fn: (tx: { entry: (id: EntryId) => Promise<unknown> }) => Promise<T> | T): Promise<T> => {
+			return fn({
+				entry: async (id: EntryId) => reader?.entry(id as number),
+			});
+		},
+		configure: async () => {
+			throw readOnlyError();
+		},
+		submit: async () => {
+			throw readOnlyError();
+		},
+		reset: async () => {
+			throw readOnlyError();
+		},
+		abort: async () => {
+			throw readOnlyError();
+		},
+	} as unknown as Conversation;
+	const optchat = new Optchat(readonlyHarness, readonlyRoot, { home, context, onReport: report });
+	return {
+		harness: readonlyHarness,
+		root: readonlyRoot,
+		optchat,
+		modelRuntime,
+		settings,
+		home,
+		config,
+		name: config.name,
+		saveConfig: async () => {
+			throw readOnlyError();
+		},
+		sanitizedEnv: () => ({ ...process.env }),
+		reload: async () => {
+			throw readOnlyError();
+		},
+		close: async () => {
+			reader?.close();
+		},
+	};
+}
+
 export async function openAgent(options: AgentOptions): Promise<Agent> {
 	const home = resolve(options.home);
 	const context = options.context ?? BACKGROUND_CONTEXT;
 	const report = options.onReport ?? ((error: unknown) => console.error(error));
-	await mkdir(join(home, ".optchat"), { recursive: true });
-	const registry = createRegistry();
-	const additions = new Home(home, registry, report);
-	await additions.loadEnv();
 	const saved = await readConfig(home);
 	const config: AgentConfig = {
 		...saved,
 		...(options.name === undefined ? {} : { name: options.name }),
 		...(options.model === undefined ? {} : { model: options.model }),
-		...(options.thinking === undefined ? {} : { thinking: options.thinking }),
+		...(options.thinking === undefined ? {} : { thinking: parseThinkingLevel(options.thinking, "--thinking") }),
 		...(options.compactor === undefined ? {} : { compactor: options.compactor }),
-		...(options.compactorThinking === undefined ? {} : { compactorThinking: options.compactorThinking }),
+		...(options.compactorThinking === undefined
+			? {}
+			: { compactorThinking: parseThinkingLevel(options.compactorThinking, "--compactor-thinking") }),
 		childRuntime: parseChildRuntime(options.childRuntime ?? process.env.OPTCHAT_CHILD_RUNTIME ?? saved.childRuntime),
 	};
+	if (options.readonly) return openReadOnlyAgent(home, config, context, report);
+	await mkdir(join(home, ".optchat"), { recursive: true, mode: 0o700 });
+	const registry = createRegistry();
+	const additions = new Home(home, registry, report);
+	await additions.loadEnv();
 	const modelRuntime = await ModelRuntime.create();
 	const settings = SettingsManager.create(home);
 	registry.install(CodingTools);
@@ -216,29 +342,29 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
 	registry.install(agentsExtension({ home, childRuntime: config.childRuntime }));
 	// The home's own additions come last: the skills section, then the extensions. They reload in place.
 	registry.install(selfExtension(additions));
-	await additions.reload();
+	const initial = await additions.reload();
+	for (const error of initial.errors) report(new Error(error));
 	const env = new NodeExecutionEnv({ cwd: home });
-	const lock = options.readonly ? async () => {} : await takeLock(home);
+	const lock = await takeLock(home);
 	// Every model request, as sent, for the visualizer (`viz`); only the process holding the lock writes it.
-	const requests = options.readonly || config.recordRequests === false ? undefined : openRequestLog(home, config, report);
+	const requests = config.recordRequests === false ? undefined : openRequestLog(home, config, report);
 	const release = async (): Promise<void> => {
 		requests?.close();
 		await lock();
 	};
-	const storage = await openNodeSqliteStorage(join(home, ".optchat", "agent.sqlite")).catch(async (error) => {
-		await release();
-		throw error;
-	});
-	const cached = withMemoryCache(modelRuntime, {
-		// ChatGPT login rejects explicit cache options even for models whose API-key endpoint supports them.
-		allowOpenAIExplicit: (model) => !modelRuntime.isUsingOAuth(model.provider),
-	});
-	const harness = await Harness.open(
-		storage,
-		{ models: requests === undefined ? cached : recordRequests(cached, requests), registry, settings: harnessSettings(settings), env: () => env, onReport: report },
-		context,
-	);
+	let storage: Awaited<ReturnType<typeof openNodeSqliteStorage>> | undefined;
+	let harness: Harness | undefined;
 	try {
+		storage = await openNodeSqliteStorage(join(home, ".optchat", "agent.sqlite"));
+		const cached = withMemoryCache(modelRuntime, {
+			// ChatGPT login rejects explicit cache options even for models whose API-key endpoint supports them.
+			allowOpenAIExplicit: (model) => !modelRuntime.isUsingOAuth(model.provider),
+		});
+		harness = await Harness.open(
+			storage,
+			{ models: requests === undefined ? cached : recordRequests(cached, requests), registry, settings: harnessSettings(settings), env: () => env, onReport: report },
+			context,
+		);
 		const chosen = parseModel(config.model) ?? {
 			provider: settings.getDefaultProvider() ?? "",
 			modelId: settings.getDefaultModel() ?? "",
@@ -274,20 +400,19 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
 					? undefined
 					: { ...chosen, thinkingLevel: config.compactorThinking }
 				: { ...compactor, ...(config.compactorThinking === undefined ? {} : { thinkingLevel: config.compactorThinking }) };
-		if (!options.readonly) {
-			// Validate the persisted turn model too: it can differ from pi's default on a resumed conversation.
-			const current = await root.agent(context);
-			validateModel(modelRuntime, current.model ?? chosen, "model", home);
-			validateModel(modelRuntime, compactorChoice ?? current.model ?? chosen, "compactor", home);
-			await optchat.configure(compactorChoice);
-			harness.resume();
-			await optchat.start();
-			additions.watch((result) => {
-				for (const error of result.errors) report(new Error(error));
-			});
-		}
+		// Validate the persisted turn model too: it can differ from pi's default on a resumed conversation.
+		const current = await root.agent(context);
+		validateModel(modelRuntime, current.model ?? chosen, "model", home);
+		validateModel(modelRuntime, compactorChoice ?? current.model ?? chosen, "compactor", home);
+		await optchat.configure(compactorChoice);
+		harness.resume();
+		await optchat.start();
+		additions.watch((result) => {
+			for (const error of result.errors) report(new Error(error));
+		});
+		const openedHarness = harness;
 		return {
-			harness,
+			harness: openedHarness,
 			root,
 			optchat,
 			modelRuntime,
@@ -296,17 +421,21 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
 			config,
 			name: config.name,
 			saveConfig: (patch) => updateConfig(home, patch),
+			sanitizedEnv: () => additions.sanitizedEnv(),
 			reload: () => additions.reload(),
 			close: async () => {
 				additions.stop();
 				await optchat.stop();
-				await harness.close(context);
+				await openedHarness.close(context);
 				await env.cleanup(context);
 				await release();
 			},
 		};
 	} catch (error) {
-		await harness.close(context).catch(() => {});
+		additions.stop();
+		if (harness !== undefined) await harness.close(context).catch(() => {});
+		else await storage?.close(context).catch(() => {});
+		await env.cleanup(context).catch(() => {});
 		await release();
 		throw error;
 	}

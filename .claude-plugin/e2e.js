@@ -5,7 +5,7 @@
 // `sh -c` as Claude Code does, writes a transcript, and reacts to channel notifications the way Claude would. The
 // hub (server/), the CLI (cli/) and the bridge are the real ones. Needs `npm run setup` first. Linux/macOS.
 import { spawn } from "node:child_process";
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -23,8 +23,11 @@ const check = (ok, what) => { console.log(`${ok ? "PASS" : "FAIL"}  ${what}`); i
 
 // --- real hub
 const server = spawn("npx", ["tsx", "src/node/entry.ts"], { cwd: join(ROOT, "server"), env: { ...env, PORT: String(PORT) }, stdio: ["ignore", "pipe", "pipe"], detached: true });
-// Take the hub down with this script however it ends, including a crashed or timed-out check.
-process.on("exit", () => { try { process.kill(-server.pid); } catch {} });
+// Take the hub down and clean up temp files however this script ends, including a crashed or timed-out check.
+process.on("exit", () => {
+	try { process.kill(-server.pid); } catch {}
+	try { rmSync(T, { recursive: true, force: true }); } catch {}
+});
 process.on("unhandledRejection", (error) => { console.log(`FAIL  ${error instanceof Error ? error.message : String(error)}`); process.exit(1); });
 let serverLog = "";
 server.stdout.on("data", (d) => (serverLog += d));
@@ -277,7 +280,7 @@ await sleep(1500);
 r = await cli("status", SID);
 check(/Name: Renamed work/.test(r.out), `a /rename title becomes the hub session name (${r.out.split("\n").find((l) => l.startsWith("Name")) ?? r.err.trim()})`);
 const SID2 = randomUUID();
-currentSid = SID2; currentTp = join(T, `${SID2}.jsonl`); writeFileSync(currentTp, "");
+currentSid = SID2; currentTp = join(T, "cc", "projects", "-work-demo", `${SID2}.jsonl`); writeFileSync(currentTp, "");
 await hook("SessionStart", { source: "clear" });
 await sleep(1000);
 r = await cli("sessions");

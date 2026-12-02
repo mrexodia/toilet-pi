@@ -1,6 +1,41 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const MAX_TEXT_BYTES = 50 * 1024;
+export const MAX_HISTORY_PAGE_BYTES = 900 * 1024;
+
+/** Account for the entire serialized page, including escaped metadata, the cursor and array commas. */
+export function historyPageBudget(source, leafId) {
+  const size = value => encoder.encode(JSON.stringify(value)).length;
+  // false is the larger encoding for each boolean. Include the cursor value separately below.
+  const base = size({ source, sanitized: true, complete: false, truncated: false, leafId, nextCursor: null, hasMore: false, messages: [] });
+  const tooLarge = () => Object.assign(new Error("History metadata or row exceeds page size"), { code: "too_large" });
+  if (base > MAX_HISTORY_PAGE_BYTES) throw tooLarge();
+  let rowBytes = 0;
+  return (message, nextCursor) => {
+    const added = size(message) + (rowBytes ? 1 : 0);
+    if (base - 4 + size(nextCursor ?? null) + rowBytes + added > MAX_HISTORY_PAGE_BYTES) {
+      if (!rowBytes) throw tooLarge();
+      return false;
+    }
+    rowBytes += added;
+    return true;
+  };
+}
+const TRUNCATION_SUFFIX = "\n[truncated]";
+const TRUNCATION_SUFFIX_BYTES = encoder.encode(TRUNCATION_SUFFIX).length;
+
+function truncateUtf8(text) {
+  const bytes = encoder.encode(text);
+  if (bytes.length <= MAX_TEXT_BYTES) return { text, truncated: false };
+  let end = Math.max(0, MAX_TEXT_BYTES - TRUNCATION_SUFFIX_BYTES);
+  // Step back past any UTF-8 continuation bytes so we never split a multi-byte codepoint.
+  if (end < bytes.length && (bytes[end] & 0xc0) === 0x80) {
+    while (end > 0 && (bytes[end] & 0xc0) === 0x80) {
+      end -= 1;
+    }
+  }
+  return { text: decoder.decode(bytes.subarray(0, end)) + TRUNCATION_SUFFIX, truncated: true };
+}
 
 /** Sanitized transcript of the branch, NOT reconstructed model context.
  * Compaction retainedTail is deliberately not expanded: its original messages
@@ -11,39 +46,88 @@ export function buildHistoryPage(entries, { source = "runtime-branch", complete 
   const messages = [];
   let truncated = false;
   for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
     let raw = entry.type === "message" ? entry.message : null;
     if (["compaction", "branch_summary"].includes(entry.type)) raw = {
       role: "assistant", content: `[${entry.type} summary]\n${entry.summary || ""}`, stopReason: "summary",
     };
-    if (!raw || !["user", "assistant", "toolResult"].includes(raw.role)) continue;
-    const content = typeof raw.content === "string" ? raw.content : (raw.content || [])
-      .filter(p => p?.type === "text" && typeof p.text === "string").map(p => p.text).join("\n");
-    let text = raw.role === "assistant" && raw.stopReason === "error" && !content ? `Error: ${raw.errorMessage || "provider error"}` : content;
-    const bytes = encoder.encode(text);
-    if (bytes.length > MAX_TEXT_BYTES) { text = decoder.decode(bytes.slice(0, MAX_TEXT_BYTES)) + "\n[truncated]"; truncated = true; }
-    const timestamp = typeof raw.timestamp === "number" ? raw.timestamp : Date.parse(entry.timestamp);
+    if (!raw || typeof raw !== "object" || !["user", "assistant", "toolResult"].includes(raw.role)) continue;
+    const content = typeof raw.content === "string"
+      ? raw.content
+      : Array.isArray(raw.content)
+        ? raw.content.filter(p => p?.type === "text" && typeof p.text === "string").map(p => p.text).join("\n")
+        : "";
+    let text = content;
+    if (raw.role === "assistant" && raw.stopReason === "error") {
+      const errorMessage = typeof raw.errorMessage === "string" ? raw.errorMessage.trim() : "";
+      if (errorMessage) {
+        const formattedError = /^error\s*:/i.test(errorMessage) ? errorMessage : `Error: ${errorMessage}`;
+        text = content ? `${content}\n\n${formattedError}` : formattedError;
+      } else if (!content) {
+        text = "Error: provider error";
+      }
+    }
+    const bounded = truncateUtf8(text);
+    text = bounded.text;
+    if (bounded.truncated) truncated = true;
+    const timestamp = typeof raw.timestamp === "number" && Number.isFinite(raw.timestamp)
+      ? raw.timestamp
+      : typeof entry.timestamp === "number" && Number.isFinite(entry.timestamp)
+        ? entry.timestamp
+        : typeof entry.timestamp === "string"
+          ? Date.parse(entry.timestamp)
+          : NaN;
     messages.push({ role: raw.role, text, ...(entry.id ? { entryId: entry.id } : {}),
       ...(Number.isFinite(timestamp) ? { timestamp } : {}),
       ...(raw.role === "assistant" && raw.stopReason ? { stopReason: raw.stopReason } : {}),
       ...(raw.role === "toolResult" ? { toolName: raw.toolName || "tool", isError: !!raw.isError } : {}),
     });
   }
-  let start = Math.max(0, messages.length - last);
-  if (since !== undefined) {
+
+  const page = [];
+  const fits = historyPageBudget(source, leafId);
+  let start = 0;
+  let pageTruncated = false;
+  let hasMore = false;
+
+  if (since != null) {
     const index = messages.findIndex(m => m.entryId === since);
     if (index < 0) throw Object.assign(new Error("Cursor is absent from this branch; refresh history without --since"), { code: "cursor_not_found" });
     start = index + 1;
+    const window = messages.slice(start, start + last);
+    for (const message of window) {
+      if (!fits(message, message.entryId || null)) {
+        pageTruncated = true;
+        break;
+      }
+      page.push(message);
+    }
+    hasMore = start + page.length < messages.length;
+  } else {
+    const windowStart = Math.max(0, messages.length - last);
+    for (let i = messages.length - 1; i >= windowStart; i -= 1) {
+      const message = messages[i];
+      if (!fits(message, messages.at(-1)?.entryId || null)) {
+        pageTruncated = true;
+        break;
+      }
+      page.push(message);
+    }
+    page.reverse();
+    start = messages.length - page.length;
+    hasMore = pageTruncated && page.length === 0 && messages.length > 0;
   }
-  const page = [];
-  let bytes = 0;
-  for (const message of messages.slice(start, start + last)) {
-    const size = encoder.encode(JSON.stringify(message)).length;
-    if (bytes + size > 1024 * 1024) break;
-    bytes += size; page.push(message);
-  }
-  const hasMore = start + page.length < messages.length;
-  return { source, sanitized: true, complete: complete && !truncated && start === 0 && !hasMore,
-    truncated: truncated || !complete, leafId, nextCursor: page.at(-1)?.entryId || null, hasMore, messages: page };
+
+  return {
+    source,
+    sanitized: true,
+    complete: complete && !truncated && !pageTruncated && start === 0 && !hasMore,
+    truncated: truncated || pageTruncated || !complete,
+    leafId,
+    nextCursor: page.at(-1)?.entryId || null,
+    hasMore,
+    messages: page,
+  };
 }
 
 /** Pi restores its persisted leaf to the last entry. An in-memory navigation
@@ -54,10 +138,18 @@ export function selectPersistedBranch(entries, tree = true) {
   const index = new Map();
   let complete = true;
   for (const entry of entries) {
-    if (typeof entry.id !== "string" || index.has(entry.id)) { complete = false; continue; }
+    if (!entry || typeof entry.id !== "string" || index.has(entry.id)) { complete = false; continue; }
     index.set(entry.id, entry);
   }
-  const leafId = entries.at(-1)?.id || null;
+  let leafId = null;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (typeof entries[i]?.id === "string") {
+      leafId = entries[i].id;
+      if (i !== entries.length - 1) complete = false;
+      break;
+    }
+  }
+  if (entries.length > 0 && leafId === null) complete = false;
   const branch = [];
   const seen = new Set();
   let id = leafId;

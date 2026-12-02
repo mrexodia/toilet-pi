@@ -89,16 +89,57 @@ test("fallback expires five minutes after the last live connection and failures 
   assert.deepEqual(f.logs, []);
 });
 
-test("fallback never crosses hostnames or masks a permanent DNS error", async (t) => {
+test("fallback never crosses hostnames, ports, or protocols, and never masks a permanent DNS error", async (t) => {
   const f = await fixture(t);
   await once(f.connect(), "open");
   f.setError(dnsError("EAI_AGAIN"));
   await fails(f.connect("another.invalid"), "EAI_AGAIN");
+  const diffPort = f.server.address().port + 1;
+  const diffPortWs = createRunnerSocketFactory({
+    log: (text) => f.logs.push(text),
+    lookup: (_host, opts, cb) => queueMicrotask(() => cb(dnsError("EAI_AGAIN"), opts.all ? [] : "", 4)),
+  })(`ws://hub.invalid:${diffPort}/ws`);
+  diffPortWs.on("error", () => {});
+  await fails(diffPortWs, "EAI_AGAIN");
   f.setError(dnsError("ENOTFOUND"));
   await fails(f.connect(), "ENOTFOUND");
   f.setError(dnsError("EAI_AGAIN"));
   await fails(f.connect(), "EAI_AGAIN");
   assert.deepEqual(f.logs, []);
+});
+
+test("fallback is scoped by protocol and port on the same factory", async (t) => {
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(server, "listening");
+  let error = null;
+  const logs = [];
+  const clients = new Set();
+  const lookup = (_host, options, callback) => {
+    queueMicrotask(() => callback(error, options.all ? [{ address: "127.0.0.1", family: 4 }] : "127.0.0.1", options.all ? undefined : 4));
+  };
+  const factory = createRunnerSocketFactory({ log: (text) => logs.push(text), lookup, now: () => 0 });
+  t.after(async () => {
+    for (const ws of clients) if (ws.readyState !== WebSocket.CLOSED) ws.terminate();
+    for (const ws of server.clients) ws.terminate();
+    await new Promise((resolve) => server.close(() => resolve()));
+  });
+  const port = server.address().port;
+  const first = factory(`ws://hub.invalid:${port}/ws`);
+  first.on("error", () => {});
+  clients.add(first);
+  await once(first, "open");
+  error = dnsError("EAI_AGAIN");
+  // Same hostname, different port must NOT reuse the cached peer.
+  const otherPort = factory(`ws://hub.invalid:${port + 1}/ws`);
+  otherPort.on("error", () => {});
+  clients.add(otherPort);
+  await fails(otherPort, "EAI_AGAIN");
+  // Same hostname and port, different protocol must NOT reuse the cached peer.
+  const otherProto = factory(`wss://hub.invalid:${port}/ws`);
+  otherProto.on("error", () => {});
+  clients.add(otherProto);
+  await fails(otherProto, "EAI_AGAIN");
+  assert.deepEqual(logs, []);
 });
 
 for (const stage of ["DNS", "TLS", "HTTP upgrade"]) {

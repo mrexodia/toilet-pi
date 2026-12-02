@@ -15,6 +15,10 @@ import type { ServerConfig, ServerCore, Timers } from '../shared/types.js'
 import { createCloudflareTransport } from './transport.js'
 
 const DEFAULT_WS_PATH = '/ws'
+const DEFAULT_CF_HISTORY_BYTES = 768 * 1024
+const MAX_CF_HISTORY_BYTES = 900 * 1024
+const DEFAULT_CF_MAX_INACTIVE_HISTORY_BYTES = 16 * 1024 * 1024
+const MAX_AUTH_BODY_BYTES = 16 * 1024
 
 interface AssetFetcher {
   fetch(request: Request): Promise<Response>
@@ -51,6 +55,7 @@ export class ToiletPiHub {
   private readonly env: Env
   private readonly config: ServerConfig
   private readonly connections = new Map<string, WebSocket>()
+  private readonly messageQueues = new Map<string, Promise<void>>()
 
   constructor(_state: unknown, env: Env) {
     this.env = env
@@ -60,15 +65,18 @@ export class ToiletPiHub {
       clearTimeout: (handle) => globalThis.clearTimeout(handle as number),
     }
 
+    const parsedHistoryBytes = Number.parseInt(env.TOILET_PI_SERVER_HISTORY_BYTES || '', 10)
+    const maxSessionHistoryBytes = Number.isFinite(parsedHistoryBytes) && parsedHistoryBytes > 0
+      ? Math.min(MAX_CF_HISTORY_BYTES, Math.max(1, parsedHistoryBytes))
+      : DEFAULT_CF_HISTORY_BYTES
+
     this.config = {
       serverToken: env.TOILET_PI_SERVER_TOKEN,
       publicUrl: '',
       publicServerUrl: '',
       wsPath: DEFAULT_WS_PATH,
-      maxSessionHistoryBytes: Math.max(
-        1,
-        Number.parseInt(env.TOILET_PI_SERVER_HISTORY_BYTES || '', 10) || 4 * 1024 * 1024,
-      ),
+      maxSessionHistoryBytes,
+      maxTotalInactiveHistoryBytes: DEFAULT_CF_MAX_INACTIVE_HISTORY_BYTES,
       log: (message) => console.log(`[${new Date().toISOString()}] ${message}`),
     }
 
@@ -105,11 +113,26 @@ export class ToiletPiHub {
 
   private attachSocket(connId: string, ws: AcceptedWebSocket): void {
     ws.addEventListener('message', (event) => {
-      void this.core.onMessage(connId, decodeWebSocketMessage((event as MessageEvent).data))
+      const payload = decodeWebSocketMessage((event as MessageEvent).data)
+      const previous = this.messageQueues.get(connId) || Promise.resolve()
+      const next = previous
+        .then(() => this.core.onMessage(connId, payload))
+        .catch((error) => {
+          console.log(
+            `[${new Date().toISOString()}] message handling failed for ${connId}: ${error instanceof Error ? error.message : String(error)}`,
+          )
+        })
+        .finally(() => {
+          if (this.messageQueues.get(connId) === next) {
+            this.messageQueues.delete(connId)
+          }
+        })
+      this.messageQueues.set(connId, next)
     })
 
     ws.addEventListener('close', (event) => {
       this.connections.delete(connId)
+      this.messageQueues.delete(connId)
       this.core.onClose(connId)
       const close = event as CloseEvent
       console.log(
@@ -126,6 +149,9 @@ export class ToiletPiHub {
       const error = (event as ErrorEvent).error
       const message = error instanceof Error ? error.message : 'WebSocket error'
       console.log(`[${new Date().toISOString()}] socket error: ${message}`)
+      this.connections.delete(connId)
+      this.messageQueues.delete(connId)
+      this.core.onClose(connId)
     })
   }
 
@@ -154,24 +180,14 @@ export default {
 
     if (url.pathname.endsWith('/auth/orchestrator-token')) {
       if (request.method !== 'POST') return methodNotAllowedResponse('POST')
-      let body = ''
-      const reader = request.body?.getReader()
-      if (reader) {
-        const chunks: Uint8Array[] = []
-        let size = 0
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-          size += value.length
-          if (size > 16384) { await reader.cancel(); return jsonResponse({ message: 'Request too large' }, 413) }
-          chunks.push(value)
-        }
-        const bytes = new Uint8Array(size)
-        let offset = 0
-        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length }
-        body = new TextDecoder().decode(bytes)
-      }
-      const result = await issueOrchestratorToken(env.TOILET_PI_SERVER_TOKEN, request.headers.get('cookie'), isAllowedWebSocketOrigin(request), body)
+      const bodyResult = await readRequestBodyLimited(request, MAX_AUTH_BODY_BYTES)
+      if (bodyResult.ok === false) return jsonResponse({ message: 'Request too large' }, 413)
+      const result = await issueOrchestratorToken(
+        env.TOILET_PI_SERVER_TOKEN,
+        request.headers.get('cookie'),
+        isAllowedWebSocketOrigin(request),
+        bodyResult.body,
+      )
       return jsonResponse(result.data, result.status)
     }
 
@@ -194,8 +210,11 @@ async function handleLoginRequest(request: Request, env: Env): Promise<Response>
     return methodNotAllowedResponse('POST')
   }
 
-  const token = await extractTokenFromRequest(request)
-  if (!hasMatchingToken(env.TOILET_PI_SERVER_TOKEN, token)) {
+  const tokenResult = await extractTokenFromRequest(request)
+  if (tokenResult.tooLarge) {
+    return jsonResponse({ ok: false, message: 'Payload too large' }, 413)
+  }
+  if (!hasMatchingToken(env.TOILET_PI_SERVER_TOKEN, tokenResult.token)) {
     return jsonResponse({ ok: false, message: 'Unauthorized' }, 401)
   }
 
@@ -223,7 +242,7 @@ async function handleLogoutRequest(request: Request, _env: Env): Promise<Respons
     return methodNotAllowedResponse('POST')
   }
 
-  if (!isAllowedCookieOrigin(request)) {
+  if (!isAllowedWebSocketOrigin(request)) {
     return jsonResponse({ ok: false, message: 'Forbidden' }, 403)
   }
 
@@ -260,7 +279,7 @@ async function handleMachineTokenRequest(request: Request, env: Env): Promise<Re
     return methodNotAllowedResponse('POST')
   }
 
-  if (!isAllowedCookieOrigin(request)) {
+  if (!isAllowedWebSocketOrigin(request)) {
     return jsonResponse({ ok: false, message: 'Forbidden' }, 403)
   }
 
@@ -286,15 +305,15 @@ async function authorizeWebSocketRequest(request: Request, expectedAdminToken: s
   if (authorization) return authenticateOrchestratorHeader(expectedAdminToken, authorization)
   const url = new URL(request.url)
   const bearerAuth = await getConnectionAuthFromToken(expectedAdminToken, url.searchParams.get('token'))
-  if (bearerAuth?.kind === 'orchestrator') return null
-  if (bearerAuth) return bearerAuth
+  if (bearerAuth?.kind === 'machine') return bearerAuth
+  if (bearerAuth) return null
 
   if (!isAllowedWebSocketOrigin(request)) return null
   return verifyAdminSessionCookie(expectedAdminToken, request.headers.get('cookie'), ADMIN_COOKIE_NAME)
 }
 
 function isWebSocketRequest(request: Request): boolean {
-  return request.headers.get('upgrade') === 'websocket'
+  return request.headers.get('upgrade')?.toLowerCase() === 'websocket'
 }
 
 function inferPublicUrls(requestUrl: string): { publicUrl: string; publicServerUrl: string } {
@@ -344,35 +363,63 @@ function decodeWebSocketMessage(message: unknown): string {
   return String(message ?? '')
 }
 
-async function extractTokenFromRequest(request: Request): Promise<string | null> {
+async function readRequestBodyLimited(
+  request: Request,
+  maxBytes = MAX_AUTH_BODY_BYTES,
+): Promise<{ ok: true; body: string } | { ok: false }> {
+  const reader = request.body?.getReader()
+  if (!reader) return { ok: true, body: '' }
+
+  const chunks: Uint8Array[] = []
+  let size = 0
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    size += value.length
+    if (size > maxBytes) {
+      await reader.cancel()
+      return { ok: false }
+    }
+    chunks.push(value)
+  }
+  const bytes = new Uint8Array(size)
+  let offset = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset)
+    offset += chunk.length
+  }
+  return { ok: true, body: new TextDecoder().decode(bytes) }
+}
+
+async function extractTokenFromRequest(
+  request: Request,
+): Promise<{ token: string | null; tooLarge: boolean }> {
   const contentType = request.headers.get('content-type') || ''
-  const body = await request.text()
+  const bodyResult = await readRequestBodyLimited(request, MAX_AUTH_BODY_BYTES)
+  if (bodyResult.ok === false) {
+    return { token: null, tooLarge: true }
+  }
+  const body = bodyResult.body
 
   if (contentType.includes('application/json')) {
     try {
       const parsed = JSON.parse(body)
-      return typeof parsed?.token === 'string' ? parsed.token : null
+      return { token: typeof parsed?.token === 'string' ? parsed.token : null, tooLarge: false }
     } catch {
-      return null
+      return { token: null, tooLarge: false }
     }
   }
 
   if (contentType.includes('application/x-www-form-urlencoded')) {
-    return new URLSearchParams(body).get('token')
+    return { token: new URLSearchParams(body).get('token'), tooLarge: false }
   }
 
   try {
     const parsed = JSON.parse(body)
-    return typeof parsed?.token === 'string' ? parsed.token : null
+    return { token: typeof parsed?.token === 'string' ? parsed.token : null, tooLarge: false }
   } catch {
-    return new URLSearchParams(body).get('token')
+    return { token: new URLSearchParams(body).get('token'), tooLarge: false }
   }
-}
-
-function isAllowedCookieOrigin(request: Request): boolean {
-  const origin = request.headers.get('origin')
-  if (!origin) return true
-  return safeGetOrigin(origin) === new URL(request.url).origin
 }
 
 function isAllowedWebSocketOrigin(request: Request): boolean {

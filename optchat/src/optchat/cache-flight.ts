@@ -65,6 +65,7 @@ export class CacheFlights {
 		};
 		const aborted = () => finish(false);
 		const timer = setTimeout(aborted, this.#waitMs);
+		timer.unref?.();
 		signal?.addEventListener("abort", aborted, { once: true });
 		if (signal?.aborted) aborted();
 		return {

@@ -10,8 +10,8 @@
  */
 
 import { existsSync, type FSWatcher, watch } from "node:fs";
-import { readdir, readFile, stat, writeFile } from "node:fs/promises";
-import { join, relative, resolve, sep } from "node:path";
+import { lstat, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Type } from "@earendil-works/pi-ai";
 import { formatSkillsForPrompt, loadSkillsFromDir } from "@earendil-works/pi-coding-agent";
@@ -30,6 +30,24 @@ import {
 	wrapTool,
 } from "@earendil-works/pi-durable";
 
+const BLOCKED_ENV_EXACT = new Set([
+	"NODE_OPTIONS",
+	"NODE_EXTRA_CA_CERTS",
+	"PATH",
+	"PATHEXT",
+	"COMSPEC",
+	"SHELL",
+]);
+
+const BLOCKED_ENV_PREFIXES = ["LD_", "DYLD_", "TOILET_PI_", "PI_", "OPTCHAT_"] as const;
+
+/** Reject environment keys that could hijack Node, the dynamic loader, shell lookup, or Toilet-Pi/Optchat control. */
+export function isBlockedEnvKey(name: string): boolean {
+	const upper = name.toUpperCase();
+	if (BLOCKED_ENV_EXACT.has(upper)) return true;
+	return BLOCKED_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix));
+}
+
 /** Parse a .env file: KEY=VALUE per line, optional quotes, # comments, `export` prefix allowed. */
 export function parseEnv(text: string): Record<string, string> {
 	const out: Record<string, string> = {};
@@ -39,10 +57,17 @@ export function parseEnv(text: string): Record<string, string> {
 		const m = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
 		if (m === null) continue;
 		let value = m[2]!.trim();
-		if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+		if (
+			value.length >= 2 &&
+			((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
+		) {
 			const quote = value[0];
 			value = value.slice(1, -1);
-			if (quote === '"') value = value.replace(/\\n/g, "\n").replace(/\\"/g, '"');
+			if (quote === '"') {
+				value = value.replace(/\\([nrt"\\])/g, (_, ch: string) =>
+					ch === "n" ? "\n" : ch === "r" ? "\r" : ch === "t" ? "\t" : ch,
+				);
+			}
 		} else {
 			const hash = value.indexOf(" #");
 			if (hash >= 0) value = value.slice(0, hash).trim();
@@ -53,17 +78,23 @@ export function parseEnv(text: string): Record<string, string> {
 }
 
 /**
- * Load `<home>/.env` into the process environment. Variables the process already had win; `owned` names the ones an
- * earlier load set, which a reload may change or remove. Returns the names now set from the file.
+ * Load `<home>/.env` into the process environment. Variables the process already had win; dangerous control keys are
+ * rejected; `owned` names the ones an earlier load set, which a reload may change or remove. Returns the names now set
+ * from the file.
  */
 export async function loadEnv(home: string, owned: Set<string> = new Set()): Promise<string[]> {
 	let text = "";
 	try {
 		text = await readFile(join(home, ".env"), "utf8");
-	} catch {
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		// no file: the variables it set before go away
 	}
-	const values = parseEnv(text);
+	const rawValues = parseEnv(text);
+	const values: Record<string, string> = {};
+	for (const [name, value] of Object.entries(rawValues)) {
+		if (!isBlockedEnvKey(name)) values[name] = value;
+	}
 	for (const name of owned) if (!(name in values)) delete process.env[name];
 	const loaded: string[] = [];
 	for (const [name, value] of Object.entries(values)) {
@@ -106,11 +137,16 @@ export type ExtensionKit = typeof kit & { readonly home: string; readonly env: N
 async function extensionFiles(dir: string): Promise<string[]> {
 	const files: string[] = [];
 	for (const name of (await readdir(dir)).sort()) {
-		if (name.startsWith(".") || name.startsWith("_")) continue;
+		if (name.startsWith(".") || name.startsWith("_") || name === "node_modules") continue;
 		const path = join(dir, name);
 		const info = await stat(path);
 		if (info.isDirectory()) {
-			for (const entry of ["index.ts", "index.js", "index.mjs"]) if (existsSync(join(path, entry))) files.push(join(path, entry));
+			for (const entry of ["index.ts", "index.js", "index.mjs"]) {
+				if (existsSync(join(path, entry))) {
+					files.push(join(path, entry));
+					break;
+				}
+			}
 		} else if (/\.(ts|js|mjs)$/.test(name) && !name.endsWith(".d.ts")) files.push(path);
 	}
 	return files;
@@ -120,12 +156,15 @@ function isExtension(value: unknown): value is Extension {
 	return typeof value === "object" && value !== null && typeof (value as { name?: unknown }).name === "string";
 }
 
-/** The newest contents of a directory tree, for telling a changed extension from an unchanged one. */
-async function newest(path: string): Promise<number> {
-	const info = await stat(path);
-	if (!info.isDirectory()) return info.mtimeMs;
+/** The newest contents of a file or directory tree, skipping node_modules and symlinks. */
+export async function newest(path: string): Promise<number> {
+	const info = await lstat(path);
+	if (info.isSymbolicLink() || !info.isDirectory()) return info.mtimeMs;
 	let latest = info.mtimeMs;
-	for (const name of await readdir(path)) latest = Math.max(latest, await newest(join(path, name)));
+	for (const name of await readdir(path)) {
+		if (name === "node_modules") continue;
+		latest = Math.max(latest, await newest(join(path, name)));
+	}
 	return latest;
 }
 
@@ -138,6 +177,7 @@ export async function loadExtensions(
 	report: (error: unknown) => void,
 ): Promise<{ extensions: { file: string; extension: Extension }[]; errors: string[] }> {
 	const dir = join(home, "extensions");
+	const resolvedDir = resolve(dir);
 	const extensions: { file: string; extension: Extension }[] = [];
 	const errors: string[] = [];
 	if (!existsSync(dir)) return { extensions, errors };
@@ -145,8 +185,10 @@ export async function loadExtensions(
 	if (!existsSync(join(dir, "package.json"))) await writeFile(join(dir, "package.json"), '{ "type": "module" }\n', "utf8");
 	for (const file of await extensionFiles(dir)) {
 		try {
-			const version = await newest(resolve(file, ".."));
-			const url = `${pathToFileURL(resolve(file)).href}?v=${Math.round(version)}`;
+			const resolvedFile = resolve(file);
+			const target = dirname(resolvedFile) === resolvedDir ? resolvedFile : dirname(resolvedFile);
+			const version = await newest(target);
+			const url = `${pathToFileURL(resolvedFile).href}?v=${Math.round(version)}`;
 			const module = (await import(url)) as { default?: unknown };
 			let value = module.default;
 			if (typeof value === "function") value = await (value as (k: ExtensionKit) => unknown)({ ...kit, home, env: process.env });
@@ -183,10 +225,13 @@ export class Home {
 	readonly #env = new Set<string>();
 	#installed = new Map<string, Extension>();
 	#skills = false;
-	#watcher: FSWatcher | undefined;
+	#watchers = new Map<string, FSWatcher>();
 	#timer: NodeJS.Timeout | undefined;
 	#reloading: Promise<Reload> | undefined;
+	#reloadAgain = false;
+	#pendingExtensions = false;
 	#onReload: ((result: Reload) => void) | undefined;
+	#allowAutoReloadExtensions = false;
 
 	constructor(home: string, registry: Registry, report: (error: unknown) => void) {
 		this.home = home;
@@ -199,18 +244,44 @@ export class Home {
 		return loadEnv(this.home, this.#env);
 	}
 
-	/** Load everything; on a later call, replace what changed and remove what is gone. */
-	reload(): Promise<Reload> {
-		if (this.#reloading !== undefined) return this.#reloading;
-		this.#reloading = this.#reload().finally(() => {
+	/** A copy of process.env with keys loaded from `<home>/.env` removed, for unrelated child sessions. */
+	sanitizedEnv(): NodeJS.ProcessEnv {
+		const env: NodeJS.ProcessEnv = { ...process.env };
+		for (const name of this.#env) delete env[name];
+		return env;
+	}
+
+	/** Load everything (or only `.env` and `skills/` when `includeExtensions` is false); concurrent calls coalesce and re-run once. */
+	reload(options: { readonly includeExtensions?: boolean } = {}): Promise<Reload> {
+		const includeExtensions = options.includeExtensions ?? true;
+		if (includeExtensions) this.#pendingExtensions = true;
+		if (this.#reloading !== undefined) {
+			this.#reloadAgain = true;
+			return this.#reloading;
+		}
+		this.#reloading = (async () => {
+			let result!: Reload;
+			do {
+				this.#reloadAgain = false;
+				const withExtensions = this.#pendingExtensions;
+				this.#pendingExtensions = false;
+				result = await this.#reload(withExtensions);
+			} while (this.#reloadAgain);
+			return result;
+		})().finally(() => {
 			this.#reloading = undefined;
 		});
 		return this.#reloading;
 	}
 
-	async #reload(): Promise<Reload> {
-		const env = await loadEnv(this.home, this.#env);
+	async #reload(includeExtensions: boolean): Promise<Reload> {
 		const errors: string[] = [];
+		let env: string[] = [...this.#env];
+		try {
+			env = await loadEnv(this.home, this.#env);
+		} catch (error) {
+			errors.push(`env: ${error instanceof Error ? error.message : String(error)}`);
+		}
 		const skills = loadSkillSection(this.home, (error) => errors.push(error instanceof Error ? error.message : String(error)));
 		if (skills !== undefined) {
 			this.#registry.install(defineExtension({ name: SKILLS_EXTENSION, sections: [skills] }));
@@ -219,28 +290,30 @@ export class Home {
 			this.#registry.uninstall({ name: SKILLS_EXTENSION });
 			this.#skills = false;
 		}
-		const loaded = await loadExtensions(this.home, () => {});
-		errors.push(...loaded.errors);
-		const next = new Map<string, Extension>();
-		for (const { extension } of loaded.extensions) {
-			if (next.has(extension.name)) {
-				errors.push(`extension ${extension.name}: two files define it; the first one wins`);
-				continue;
-			}
-			next.set(extension.name, extension);
-			this.#registry.install(extension);
-		}
 		const removed: string[] = [];
-		for (const [name, extension] of this.#installed) {
-			if (next.has(name)) continue;
-			this.#registry.uninstall(extension);
-			removed.push(name);
+		if (includeExtensions) {
+			const loaded = await loadExtensions(this.home, () => {});
+			errors.push(...loaded.errors);
+			const next = new Map<string, Extension>();
+			for (const { extension } of loaded.extensions) {
+				if (next.has(extension.name)) {
+					errors.push(`extension ${extension.name}: two files define it; the first one wins`);
+					continue;
+				}
+				next.set(extension.name, extension);
+				this.#registry.install(extension);
+			}
+			for (const [name, extension] of this.#installed) {
+				if (next.has(name)) continue;
+				this.#registry.uninstall(extension);
+				removed.push(name);
+			}
+			this.#installed = next;
 		}
-		this.#installed = next;
 		const result: Reload = {
 			env,
 			skills: this.#skills,
-			extensions: [...next.values()].map((e) => ({ name: e.name, tools: (e.tools ?? []).map((t) => t.name) })),
+			extensions: [...this.#installed.values()].map((e) => ({ name: e.name, tools: (e.tools ?? []).map((t) => t.name) })),
 			removed,
 			errors,
 		};
@@ -248,31 +321,76 @@ export class Home {
 		return result;
 	}
 
-	/** Reload a moment after a file under skills/, extensions/ or .env changes. */
-	watch(onReload?: (result: Reload) => void): void {
-		this.#onReload = onReload;
-		if (this.#watcher !== undefined) return;
+	#scheduleReload(includeExtensions: boolean): void {
+		if (includeExtensions) this.#pendingExtensions = true;
+		if (this.#timer !== undefined) clearTimeout(this.#timer);
+		this.#timer = setTimeout(() => {
+			this.#timer = undefined;
+			const withExtensions = this.#pendingExtensions;
+			this.#pendingExtensions = false;
+			void this.reload({ includeExtensions: withExtensions }).catch(this.#report);
+		}, 500);
+		this.#timer.unref?.();
+	}
+
+	#watchSubdir(name: "skills" | "extensions", includeExtensions: boolean): void {
+		const dir = join(this.home, name);
+		if (this.#watchers.has(name) || !existsSync(dir)) return;
 		try {
-			this.#watcher = watch(this.home, { recursive: true }, (_event, filename) => {
-				const path = String(filename ?? "").split(sep).join("/");
-				if (!(path === ".env" || path.startsWith("skills/") || path.startsWith("extensions/"))) return;
-				if (this.#timer !== undefined) clearTimeout(this.#timer);
-				this.#timer = setTimeout(() => {
-					this.#timer = undefined;
-					void this.reload().catch(this.#report);
-				}, 500);
+			const w = watch(dir, { recursive: true }, () => {
+				this.#scheduleReload(includeExtensions);
 			});
-			this.#watcher.on("error", (error) => this.#report(error));
-			this.#watcher.unref();
+			w.on("error", (error) => {
+				this.#watchers.delete(name);
+				w.close();
+				this.#report(error);
+			});
+			w.unref();
+			this.#watchers.set(name, w);
+		} catch (error) {
+			this.#report(error);
+		}
+	}
+
+	/**
+	 * Reload a moment after `.env` or `skills/` changes. By default, `extensions/` are NOT auto-executed on filesystem
+	 * events unless `allowAutoReloadExtensions` is true (use the explicit `reload` tool or `/reload` instead).
+	 */
+	watch(onReload?: (result: Reload) => void, options: { readonly allowAutoReloadExtensions?: boolean } = {}): void {
+		this.#onReload = onReload;
+		this.#allowAutoReloadExtensions = options.allowAutoReloadExtensions === true;
+		this.#watchSubdir("skills", false);
+		if (this.#allowAutoReloadExtensions) this.#watchSubdir("extensions", true);
+		if (this.#watchers.has("home")) return;
+		try {
+			// Non-recursive watch on home only sees top-level `.env` and creation of `skills/` or `extensions/`, never `.optchat/`.
+			const w = watch(this.home, { recursive: false }, (_event, filename) => {
+				const name = String(filename ?? "").split(sep)[0] ?? "";
+				if (name === ".env") {
+					this.#scheduleReload(false);
+				} else if (name === "skills") {
+					this.#watchSubdir("skills", false);
+					this.#scheduleReload(false);
+				} else if (name === "extensions" && this.#allowAutoReloadExtensions) {
+					this.#watchSubdir("extensions", true);
+					this.#scheduleReload(true);
+				}
+			});
+			w.on("error", (error) => this.#report(error));
+			w.unref();
+			this.#watchers.set("home", w);
 		} catch (error) {
 			this.#report(error);
 		}
 	}
 
 	stop(): void {
-		if (this.#timer !== undefined) clearTimeout(this.#timer);
-		this.#watcher?.close();
-		this.#watcher = undefined;
+		if (this.#timer !== undefined) {
+			clearTimeout(this.#timer);
+			this.#timer = undefined;
+		}
+		for (const w of this.#watchers.values()) w.close();
+		this.#watchers.clear();
 	}
 }
 
