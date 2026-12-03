@@ -164,6 +164,8 @@ export interface OverviewSession {
   cwd: string | null
   preview: string | null
   updatedAt: number
+  /** Newest known message timestamp, or 0 when there is none. */
+  lastMessageAt: number
   owner: RunnerRole | null
   busy: boolean
   model: string | null
@@ -289,6 +291,7 @@ export interface CatalogSessionMessage {
   cwd?: string | null
   preview?: string | null
   updatedAt?: number
+  lastMessageAt?: number
   model?: string | null
   busy?: boolean
 }
@@ -730,6 +733,7 @@ function isCatalogSession(value: unknown): boolean {
     isOptionalString(value.sessionName) &&
     isOptionalString(value.cwd) &&
     isOptionalString(value.preview) &&
+    isOptionalNumber(value.lastMessageAt) &&
     isOptionalNumber(value.updatedAt) &&
     isOptionalString(value.model) &&
     isOptionalBoolean(value.busy)

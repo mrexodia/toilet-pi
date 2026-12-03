@@ -124,6 +124,33 @@ describe('createServerCore', () => {
     expect(snapshot?.session?.history).toEqual(history)
     expect(snapshot?.session?.queuedInputs.map(input => input.inputId)).toEqual(['still-pending'])
   })
+  it('ranks chats by message time, not snapshot loads, reconnects or status changes', async () => {
+    const { core, transport } = createTestServer()
+    for (const id of ['host', 'web', 'runner']) connect(transport, core, id)
+    await send(core, 'host', { type: 'hello', role: 'host-supervisor', hostId: 'host-1' })
+    await send(core, 'host', { type: 'host_sessions', hostId: 'host-1', sessions: [
+      { sessionGuid: 'old', lastMessageAt: 10, updatedAt: 100 },
+      { sessionGuid: 'recent', lastMessageAt: 20 },
+      { sessionGuid: 'empty', updatedAt: 200 },
+    ] })
+    await send(core, 'web', { type: 'hello', role: 'web' })
+    function ranks() {
+      const overview = transport.drain('web').reverse().find(m => m.type === 'overview')
+      return overview?.hosts[0].sessions.map(s => [s.sessionGuid, s.lastMessageAt])
+    }
+    const initial = [['recent', 20], ['old', 10], ['empty', 0]]
+    expect(ranks()).toEqual(initial)
+    await send(core, 'web', { type: 'attach', sessionGuid: 'old' })
+    const message = { role: 'user', text: 'old prompt', timestamp: 10 }
+    await send(core, 'host', { type: 'session_snapshot_data', session: { sessionGuid: 'old', history: [message], updatedAt: 100 } })
+    expect(ranks()).toEqual(initial)
+    await send(core, 'runner', { type: 'hello', role: 'interactive', hostId: 'host-1', sessionGuid: 'old', history: [message], updatedAt: 300 })
+    await send(core, 'runner', { type: 'session_event', sessionGuid: 'old', event: { type: 'busy', busy: true } })
+    expect(ranks()).toEqual(initial)
+    await send(core, 'runner', { type: 'session_event', sessionGuid: 'old', event: { type: 'message', message: { role: 'assistant', text: 'reply', timestamp: 30 } } })
+    expect(ranks()).toEqual([['old', 30], ['recent', 20], ['empty', 0]])
+  })
+
   it('requires hello before other messages', async () => {
     const { core, transport } = createTestServer()
     connect(transport, core, 'web-1')

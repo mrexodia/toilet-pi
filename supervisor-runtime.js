@@ -80,7 +80,7 @@ export async function scanSupervisorSessions(runtimeConfig) {
   }
 
   return Array.from(sessionsByGuid.values()).sort(
-    (a, b) => b.updatedAt - a.updatedAt,
+    (a, b) => b.lastMessageAt - a.lastMessageAt || b.updatedAt - a.updatedAt,
   );
 }
 

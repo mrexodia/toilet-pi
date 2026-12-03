@@ -801,7 +801,7 @@ function flattenSessions() {
 			});
 		}
 	}
-	list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+	list.sort((a, b) => (b.lastMessageAt || 0) - (a.lastMessageAt || 0) || a.sessionGuid.localeCompare(b.sessionGuid));
 	return list;
 }
 
@@ -818,21 +818,15 @@ function buildProjects() {
 				hostname: session.hostname,
 				hostConnected: session.hostConnected,
 				cwd,
-				updatedAt: session.updatedAt || 0,
 				sessions: [],
 			};
 			groups.set(key, group);
 		}
-		group.updatedAt = Math.max(group.updatedAt, session.updatedAt || 0);
 		group.sessions.push(session);
 	}
 
-	const projects = Array.from(groups.values());
-	for (const project of projects) {
-		project.sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-	}
-	projects.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-	return projects;
+	// The globally sorted list encounters each project at its newest chat first.
+	return Array.from(groups.values());
 }
 
 function renderBrowserList() {

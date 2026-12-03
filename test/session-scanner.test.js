@@ -50,6 +50,7 @@ test("scanSessions reuses immutable cached summaries and reparses changed files"
     const changed = await scanSessions(fixture.sessionDir);
     assert.equal(changed[0].sessionName, "Updated name");
     assert.equal(changed[0].updatedAt, 3);
+    assert.equal(changed[0].lastMessageAt, 1);
 
     const rename = Buffer.from(encodeEntries([{ type: "session_info", name: "Split 🌱", timestamp: 4 }]));
     const split = rename.indexOf("🌱") + 1;
@@ -138,19 +139,22 @@ test("readSessionSnapshot reads sessionName from active branch and does not forc
       encodeEntries([
         { type: "session", id: "big-1", cwd: "/tmp/project", timestamp: 10 },
         { type: "message", timestamp: 11, message: { role: "user", content: "hello big" } },
-        { type: "message", timestamp: 12, message: { role: "assistant", content: [{ type: "text", text: padding }] } },
+        { type: "message", timestamp: 15, message: { role: "assistant", timestamp: 12, content: [{ type: "text", text: padding }] } },
+        { type: "model_change", timestamp: 16 },
       ]),
     );
     const firstScan = await scanSessions(sessionDir);
     const bigFirst = firstScan.find((s) => s.sessionGuid === "big-1");
     assert.equal(bigFirst.preview, "hello big");
     assert.equal(bigFirst.sessionName, null);
+    assert.equal(bigFirst.lastMessageAt, 12);
 
     await appendFile(bigFile, encodeEntries([{ type: "session_info", name: "Renamed Big", timestamp: 99 }]));
     const secondScan = await scanSessions(sessionDir);
     const bigSecond = secondScan.find((s) => s.sessionGuid === "big-1");
     assert.equal(bigSecond.sessionName, "Renamed Big");
     assert.equal(bigSecond.updatedAt, 99);
+    assert.equal(bigSecond.lastMessageAt, 12);
   } finally {
     await rm(sessionDir, { recursive: true, force: true });
   }

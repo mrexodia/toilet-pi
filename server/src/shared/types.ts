@@ -63,6 +63,7 @@ export interface CatalogSession {
   cwd: string | null
   preview: string | null
   updatedAt: number
+  lastMessageAt: number
   model?: string | null
   busy?: boolean
 }
@@ -111,6 +112,7 @@ export interface SessionState {
   runnerStatus: string | null
   pendingInputs: PendingInput[]
   queuedInputs: QueuedInput[]
+  lastMessageAt: number
   updatedAt: number
 }
 

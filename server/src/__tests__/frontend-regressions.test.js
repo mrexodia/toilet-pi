@@ -32,6 +32,8 @@ function createUiFixture() {
         updateControls();
       },
       handleMessage,
+      flattenSessions,
+      buildProjects,
       renderSession,
       openConfirmModal,
       openInstallationModal,
@@ -47,6 +49,22 @@ function createUiFixture() {
 }
 
 describe('frontend UI & PWA regressions', () => {
+  it('orders chats across hosts and groups projects by their newest message', () => {
+    const { dom, w } = createUiFixture()
+    try {
+      w.__test.setup([
+        { hostId: 'h1', sessions: [{ sessionGuid: 'old', cwd: '/repo', lastMessageAt: 1, updatedAt: 100 }] },
+        { hostId: 'h2', sessions: [
+          { sessionGuid: 'empty', cwd: '/repo', updatedAt: 101 },
+          { sessionGuid: 'new', cwd: '/repo', lastMessageAt: 2 },
+        ] },
+      ])
+      const ids = sessions => sessions.map(s => s.sessionGuid)
+      expect(ids(w.__test.flattenSessions())).toEqual(['new', 'old', 'empty'])
+      expect(w.__test.buildProjects().map(p => ids(p.sessions))).toEqual([['new', 'empty'], ['old']])
+    } finally { dom.window.close() }
+  })
+
   it('preserves history DOM nodes while streaming updates re-render only the live container', () => {
     const { dom, w } = createUiFixture()
     try {

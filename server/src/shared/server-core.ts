@@ -880,7 +880,9 @@ export function createServerCore(
     session.streamingThinkingText =
       typeof message.streamingThinkingText === 'string' ? message.streamingThinkingText : null
     session.runnerStatus = 'running'
-    session.updatedAt = getRunnerUpdatedAt(message, session.history)
+    const historyTimestamp = newestMessageTimestamp(message.history || [])
+    session.lastMessageAt = Math.max(session.lastMessageAt, historyTimestamp)
+    session.updatedAt = Math.max(message.updatedAt || 0, session.lastMessageAt) || Date.now()
     clearFinishedTools(session)
     return hasHistory
   }
@@ -978,6 +980,7 @@ export function createServerCore(
         break
       case 'message':
         if (event.message) {
+          session.lastMessageAt = Math.max(session.lastMessageAt, event.message.timestamp || 0)
           const fitted = fitMessageToByteBudget(event.message, maxSessionHistoryBytes)
           if (fitted) {
             session.history.push(fitted)
@@ -1238,6 +1241,7 @@ export function createServerCore(
     session.preview = found.session.preview || null
     session.model = found.session.model || null
     session.busy = !!found.session.busy
+    session.lastMessageAt = found.session.lastMessageAt
     session.updatedAt = found.session.updatedAt || Date.now()
     sessions.set(sessionGuid, session)
     return session
@@ -1279,6 +1283,7 @@ export function createServerCore(
       runnerStatus: null,
       pendingInputs: [],
       queuedInputs: [],
+      lastMessageAt: 0,
       updatedAt: Date.now(),
     }
   }
@@ -1445,6 +1450,7 @@ export function createServerCore(
     }
 
     session.preview = getSessionPreview({ history: session.history }) || session.preview
+    session.lastMessageAt = Math.max(session.lastMessageAt, newestMessageTimestamp(loadedHistory))
     session.updatedAt = Math.max(session.updatedAt || 0, snapshot.updatedAt || 0, Date.now())
     enforceInactiveHistoryBudget()
 
@@ -1510,6 +1516,7 @@ export function createServerCore(
           sessionName: entry.sessionName || null,
           cwd: entry.cwd || null,
           preview: entry.preview || null,
+          lastMessageAt: entry.lastMessageAt,
           updatedAt: entry.updatedAt || 0,
           owner: null,
           busy: false,
@@ -1535,6 +1542,7 @@ export function createServerCore(
           sessionName: session.sessionName || current.sessionName || null,
           cwd: session.cwd || current.cwd || null,
           preview: getSessionPreview(session) || session.preview || current.preview || null,
+          lastMessageAt: Math.max(session.lastMessageAt, current.lastMessageAt || 0),
           updatedAt: Math.max(session.updatedAt || 0, current.updatedAt || 0),
           owner: session.owner,
           busy: session.busy,
@@ -1548,7 +1556,7 @@ export function createServerCore(
       }
 
       const sessionsForHost = Array.from(merged.values()).sort(
-        (a, b) => (b.updatedAt || 0) - (a.updatedAt || 0),
+        (a, b) => b.lastMessageAt - a.lastMessageAt || a.sessionGuid.localeCompare(b.sessionGuid),
       )
       const sessionHostname = Array.from(sessions.values()).find(
         (session) => session.hostId === hostId && session.hostname,
@@ -1682,22 +1690,8 @@ export function createServerCore(
     }
   }
 
-  function getRunnerUpdatedAt(
-    message: HelloRunnerMessage,
-    history: SanitizedMessage[] = [],
-  ): number {
-    const direct =
-      typeof message.updatedAt === 'number' && Number.isFinite(message.updatedAt)
-        ? message.updatedAt
-        : 0
-    const historyTimestamp = history.reduce((max, entry) => {
-      const value = typeof entry?.timestamp === 'number' && Number.isFinite(entry.timestamp)
-        ? entry.timestamp
-        : 0
-      return Math.max(max, value)
-    }, 0)
-    const latest = Math.max(direct, historyTimestamp)
-    return latest || Date.now()
+  function newestMessageTimestamp(history: SanitizedMessage[]): number {
+    return history.reduce((latest, message) => Math.max(latest, message.timestamp || 0), 0)
   }
 
   function formatSessionLabel(session: SessionState): string {
@@ -1782,6 +1776,7 @@ export function createServerCore(
       sessionName: session?.sessionName || null,
       cwd: session?.cwd || null,
       preview: session?.preview || null,
+      lastMessageAt: session?.lastMessageAt || 0,
       updatedAt: typeof session?.updatedAt === 'number' ? session.updatedAt : 0,
       model: session?.model || null,
       busy: !!session?.busy,

@@ -91,7 +91,7 @@ export async function scanSessions(sessionDir = getDefaultSessionDir()) {
   }
 
   pruneCaches(resolvedSessionDir, seenFiles);
-  sessions.sort((a, b) => b.updatedAt - a.updatedAt);
+  sessions.sort((a, b) => b.lastMessageAt - a.lastMessageAt);
   return sessions;
 }
 
@@ -244,6 +244,11 @@ async function scanFileRange(sessionFile, state, { start = 0, end, skipFirstLine
       normalizeTimestamp(entry.message?.timestamp),
     );
 
+    if (entry.type === "message" && entry.message) {
+      const timestamp = normalizeTimestamp(entry.message.timestamp) || normalizeTimestamp(entry.timestamp);
+      state.lastMessageAt = Math.max(state.lastMessageAt, timestamp);
+    }
+
     if (!state.header && entry.type === "session") {
       state.header = entry;
       return;
@@ -279,16 +284,7 @@ async function scanFileRange(sessionFile, state, { start = 0, end, skipFirstLine
       if (
         fastPath &&
         state.header &&
-        state.firstUserText &&
-        !line.includes('"session_info"')
-      ) {
-        continue;
-      }
-      if (
-        fastPath &&
-        state.header &&
-        !state.firstUserText &&
-        !line.includes('"user"') &&
+        !line.includes('"message"') &&
         !line.includes('"session_info"')
       ) {
         continue;
@@ -326,6 +322,7 @@ async function summarizeSessionFile(sessionFile, info, cached = null) {
       header: { id: cached.summary.sessionGuid, cwd: cached.summary.cwd },
       sessionName: cached.summary.sessionName,
       firstUserText: cached.summary.preview,
+      lastMessageAt: cached.summary.lastMessageAt,
       updatedAt: cached.summary.updatedAt || 0,
     };
     const delta = info.size - cached.nextOffset;
@@ -352,6 +349,7 @@ async function summarizeSessionFile(sessionFile, info, cached = null) {
         cwd: state.header.cwd || null,
         sessionName: state.sessionName,
         preview: state.firstUserText,
+        lastMessageAt: state.lastMessageAt,
         updatedAt: state.updatedAt || info.mtimeMs,
       },
     };
@@ -362,6 +360,7 @@ async function summarizeSessionFile(sessionFile, info, cached = null) {
     header: null,
     sessionName: null,
     firstUserText: null,
+    lastMessageAt: 0,
     updatedAt: 0,
   };
 
@@ -402,6 +401,7 @@ async function summarizeSessionFile(sessionFile, info, cached = null) {
       cwd: state.header.cwd || null,
       sessionName: state.sessionName,
       preview: state.firstUserText,
+      lastMessageAt: state.lastMessageAt,
       updatedAt: state.updatedAt || info.mtimeMs,
     },
   };
