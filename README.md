@@ -2,71 +2,90 @@
 
 <img width="3024" height="1562" alt="image" src="https://github.com/user-attachments/assets/f70a7b2d-83ce-4813-905d-58bc3fd37886" />
 
-Control your [pi](https://github.com/earendil-works/pi), OMP, and OpenCode sessions from a browser or CLI.
+Control your [pi](https://github.com/earendil-works/pi), OMP, OpenCode, Claude Code, and Optchat sessions across all your machines from one mobile-friendly web UI or CLI.
 
-Toilet-Pi gives you one mobile-friendly view of pi sessions across your computers. You can watch active work, send prompts, abort a run, resume an inactive session in the background, or start a new session in a project.
+Watch active work live, send prompts, answer permission prompts, switch models and thinking levels, abort runs, resume inactive sessions in the background, or start new sessions in existing project folders, without moving session files or model credentials off your computers.
 
 ## How it works
 
-```text
-Browser
-   │
-   ▼
-Central Toilet-Pi server
-   ▲                 ▲
-   │                 │
-Optional supervisor  Shared extension
-(discovery/resume)   (one per running session)
-   │                 │
-   └── pi / OMP      └── new headless pi / OMP sessions in existing folders
+```mermaid
+flowchart LR
+    UI["Web UI (PWA) & CLI"] <--> Hub["Central Toilet-Pi Server\n(Node.js or Cloudflare Workers)"]
+    Hub <--> Runners["Agent Integrations\npi / OMP / OpenCode / Claude Code / Optchat"]
+    Hub <--> Sup["Optional Host Supervisor\n(inactive pi/OMP discovery & resume)"]
 ```
 
-The central server is a lightweight WebSocket hub: it keeps a live overview of connected machines and routes browser commands and session events. Normal interactive sessions connect directly through the shared Toilet-Pi extension and can launch new headless sessions in other folders on their machine (Pi launches Pi, OMP launches OMP). The optional supervisor discovers local pi and OMP session files and enables inactive-session history and resume.
-
-This design provides one UI across multiple computers without moving session files or model credentials to the server. Connections are outbound from each machine, interactive sessions remain independent when Toilet-Pi is unavailable, and server state can be rebuilt as machines and sessions reconnect.
+Each machine connects **outbound** to the central Toilet-Pi server, no inbound ports are needed on your dev machines, interactive sessions keep working even if the server is offline, and session files stay local. For protocol details, authentication tiers, connection recovery, and internals, see [Architecture](docs/architecture.md).
 
 ## What you get
 
-- Live access to normal interactive pi sessions
-- Sessions grouped by machine or project
-- Remote prompts and aborts
-- Background resume for inactive sessions
-- New background sessions from the browser
-- Seamless handoff back to the local pi TUI
-- Plain-text orchestration CLI with tracked dispatch, settlement waits, and branch-aware history
-- Scoped orchestrator tokens and browser model/thinking selection
-- Claude Code sessions alongside pi ones: watch, prompt, answer permission prompts and abort ([.claude-plugin](.claude-plugin/README.md))
-- Native OpenCode V2 sessions: live output, persisted remote prompts, permission replies, model variants, history, abort, archive, and new sessions
-
-Interactive sessions remain usable if Toilet-Pi is offline. Background sessions keep running and reconnect after temporary server outages. Runner-launched sessions survive their launching session exiting; supervisor-managed sessions stop when that supervisor shuts down. Both stop when the session is closed or an interactive agent takes ownership.
+- **One view across machines:** sessions sorted by recent activity or grouped by machine and project folder
+- **Pi & OMP:** live interactive sessions, seamless takeover between background and local TUI, model/thinking selection, new background sessions from the browser or CLI, and optional supervisor discovery/resume for inactive sessions
+- **OpenCode V2:** native mirroring of open TUI/Desktop tabs, persisted remote prompts (`steer`/`follow-up`), permission replies, model variants, history, abort, archive, and launching new sessions
+- **Claude Code:** live mirroring, remote prompts, tool permission replies, abort, and close via the bundled plugin ([.claude-plugin/README.md](.claude-plugin/README.md))
+- **Optchat:** a long-running, never-ending-memory agent with a binary-tree summary view, visualizer, and built-in tools to orchestrate your other Toilet-Pi sessions ([optchat/README.md](optchat/README.md))
+- **Orchestration CLI:** plain-text CLI with saved login, scoped orchestrator tokens, tracked dispatch, settlement waits, model/thinking control, and branch-aware history ([docs/cli.md](docs/cli.md))
 
 ## Requirements
 
 - Node.js 22.19 or newer
-- A compatible coding agent: [`pi`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent), OMP, or OpenCode V2
 - Git
+- At least one supported coding agent: [`pi`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent), OMP, OpenCode V2, or Claude Code
 
 ## Quick start
 
-### 1. Install Toilet-Pi
-
-Clone the repository, install its dependencies, and install the extension for your agent:
+### 1. Clone and install
 
 ```bash
 git clone https://github.com/mrexodia/toilet-pi.git
 cd toilet-pi
 npm run setup
+```
+
+### 2. Start the server
+
+```bash
+npm start
+```
+
+By default the server listens on `http://localhost:3457`, stores its generated admin token in `~/.pi/agent/toilet-pi-server.json`, and prints an **Admin login URL** when run locally in a terminal (set `TOILET_PI_PRINT_ADMIN_URL=1` to print it in non-interactive environments). Open that URL in your browser.
+
+To host on Cloudflare Workers instead, see [Cloudflare Workers deployment](#cloudflare-workers-deployment).
+
+### 3. Generate a machine connect URL
+
+In the web UI:
+
+1. Open **Machine setup**.
+2. Generate a machine connect URL (`ws://...` or `wss://...`).
+3. Copy it.
+
+Use the generated machine connect URL for connecting agents, never the browser Admin login URL. Generate a separate machine URL for each computer.
+
+### 4. Install and connect your agent(s)
+
+#### Pi / OMP
+
+```bash
 # pi
-pi install https://github.com/mrexodia/toilet-pi
+pi install git:https://github.com/mrexodia/toilet-pi
 
 # OMP
 omp plugin install github:mrexodia/toilet-pi
 ```
 
-Both agents load the same `toilet-pi.ts` extension; OMP does not require a separate entrypoint.
+Both agents load the same `toilet-pi.ts` extension. Start `pi` or `omp` and connect the machine:
 
-For OpenCode, add the published package to the `plugins` array in your global or project
-`opencode.json(c)`:
+```text
+/toilet-pi setup wss://your-server/ws?token=...
+```
+
+To try without installing permanently: `pi -e https://github.com/mrexodia/toilet-pi`.
+To update later: `pi update --extensions` (Pi) or `omp plugin upgrade toilet-pi` (OMP), then restart or `/reload`.
+
+#### OpenCode
+
+Add `"toilet-pi"` to the `plugins` array in your global or project `opencode.json(c)` (use global config for Desktop tab tracking):
 
 ```jsonc
 {
@@ -75,196 +94,103 @@ For OpenCode, add the published package to the `plugins` array in your global or
 }
 ```
 
-OpenCode resolves the npm package and loads its server, TUI, and RPC exports together; no separate
-`npm install`, supervisor, or detached agent process is needed. When developing from this checkout,
-run `npm install` in the repository and use its absolute path instead of `"toilet-pi"`.
+OpenCode loads the server, TUI, GUI, and RPC exports directly from the package. When developing from a local checkout, run `npm install` and point `plugins` to the checkout's absolute path.
 
-To update later, run `pi update --extensions` for pi or `omp plugin upgrade toilet-pi` for OMP, then restart the agent or run `/reload`.
+Then run `/toilet-pi setup wss://your-server/ws?token=...` in the OpenCode TUI. The connect URL is saved in `~/.pi/agent/toilet-pi.json` (not in `opencode.json`).
 
-### 2. Start the server
+#### Claude Code
+
+Install the plugin from a marketplace (e.g., [mrexodia/claude-marketplace](https://github.com/mrexodia/claude-marketplace)):
 
 ```bash
-npm start
+claude plugin marketplace add mrexodia/claude-marketplace
+claude plugin install toilet-pi@mrexodia
 ```
 
-The server prints an **Admin login URL**. Open that URL in your browser.
+It automatically reuses the connect URL saved by `/toilet-pi setup` (or configure `connect_url` via `/plugin` → toilet-pi → configure). Every Claude Code session is mirrored live; to also send prompts, answer permissions, and abort remotely, start Claude with:
 
-By default the server runs at `http://localhost:3457`. Its generated admin token is stored in `~/.pi/agent/toilet-pi-server.json`.
+```bash
+claude --dangerously-load-development-channels plugin:toilet-pi@mrexodia
+```
 
-### 3. Connect your machine
+See [.claude-plugin/README.md](.claude-plugin/README.md) for full setup and options.
 
-In the web UI:
+#### Optchat (long-running orchestrator agent)
 
-1. Open **Installation**.
-2. Generate a machine connect URL.
-3. Copy the URL.
+Optchat is a standalone durable agent included in this repo that maintains a never-ending chat compressed into a binary tree of summaries, runs as a session on your Toilet-Pi hub, and can delegate work to your other connected agents:
 
-Then open pi or OMP on that machine and run:
+```bash
+npm run optchat:setup
+npm run optchat -- --home ~/optchat setup
+npm run optchat -- --home ~/optchat serve
+```
+
+See [optchat/README.md](optchat/README.md) for details, including the local memory & request visualizer (`viz`).
+
+### 5. Choose live sessions only or supervisor discovery (Pi / OMP)
+
+- **Live sessions only (no disk scan):** Keep at least one connected Pi or OMP running on the machine (for example over SSH in tmux/screen/herdr). From the web UI, CLI (`new`), or Optchat (`agent_new`), choose **New Session** and enter an existing absolute folder path on that machine. Pi parents launch Pi children; OMP parents launch OMP children. Launched sessions survive their launching session exiting.
+- **Supervisor discovery (optional):** To list inactive local Pi/OMP sessions, read inactive history, and resume inactive sessions from the browser or CLI, run:
+
+  ```bash
+  npm run supervisor
+  ```
+
+  Supervisor-managed background sessions stop when the supervisor exits; interactive sessions take over automatically if you resume the same session in a local terminal.
+
+## Using the web UI & extension
+
+In the web UI you can:
+
+- Switch between **Sessions** (recent activity across machines) and **Projects** (grouped by machine and folder)
+- Watch live streaming output, thinking blocks, tool calls/diffs, token usage, and cost
+- Send prompts, queue messages while busy, abort runs, or close/archive sessions
+- Expand **Session model / thinking** to inspect and change the active session's model and thinking level
+- Reply to OpenCode (`yes|always|no <id>`) and Claude Code (`yes|no [id]`) permission prompts directly in chat
+- Install the UI as a mobile or desktop PWA (instructions inside **Machine setup**)
+
+Inside Pi, OMP, or OpenCode TUI:
 
 ```text
-/toilet-pi setup wss://your-server/ws?token=...
+/toilet-pi                         # show subcommands
+/toilet-pi setup [connect-url]     # configure or replace this machine's connect URL
+/toilet-pi status                  # show current connection status
 ```
-
-The same command works in the OpenCode TUI. `/toilet-pi status` reports how many OpenCode sessions
-the shared service currently mirrors. The connect token is saved in the existing owner-only
-`~/.pi/agent/toilet-pi.json` file, not in `opencode.json`.
-
-Use the exact `ws://` or `wss://` URL generated by the web UI. Do not use the browser Admin login URL.
-
-### 4. Choose live sessions only or supervisor discovery
-
-**Live sessions only (no project scan):** keep one connected Pi running on the machine, for example over SSH inside herdr, tmux, or screen. From the web UI, select that session and choose **New Session**, then enter an existing absolute folder path on that machine. The CLI and Optchat's `agent_new` use the same launch path. Children connect directly, can launch further sessions, and do not depend on the initial SSH terminal or Pi staying alive. Only connected sessions/projects are listed; inactive sessions are not discovered or resumable in this mode.
-
-The chosen runtime and its model credentials must already be installed on the target machine. New children use RPC mode with a small detached stdin-keeping worker, not a scanning supervisor. **Pi launches Pi; OMP launches OMP.** The browser prefers the selected active parent as launcher, even when a supervisor is available. This does not copy files, create folders, or transfer the parent's selected model; children use their runtime's normal configuration and separate session storage. `TOILET_PI_PI_COMMAND` / `TOILET_PI_OMP_COMMAND` override the executable (one command, not a shell fragment). Set `TOILET_PI_DISABLE_LAUNCH=1` before starting a runner to disable its launch capability. Optchat defaults to Pi children; configure `"childRuntime": "omp"` in its home's `optchat.json`, use its setup wizard, or pass `--child-runtime omp` / `OPTCHAT_CHILD_RUNTIME=omp`. Explicit `agent_new` or CLI `new --runtime pi|omp` choices override the default.
-
-**Supervisor discovery (optional):** to include inactive projects and enable persisted history/resume, keep this running:
-
-```bash
-npm run supervisor
-```
-
-The supervisor makes local pi and OMP sessions and projects visible and starts matching background processes when requested from the browser.
-
-### 5. Use Toilet-Pi
-
-Open the web UI to:
-
-- inspect sessions across connected machines
-- send a prompt to an active session
-- resume an inactive session by sending it a prompt
-- start a new session from the **Projects** view
-- abort an active run
-
-Normal local pi and OMP sessions connect automatically through `toilet-pi.ts`.
-OMP preserves extension instances across `/new`, `/resume`, `/fork`, and branch operations, so Toilet-Pi handles OMP's `session_switch` and `session_branch` events and reconnects whenever the session GUID changes. Pi's separate shutdown/start replacement lifecycle is also supported. Same-identity reloads, tree navigation, and successful compaction refresh the existing connection instead.
-
-Toilet-Pi mirrors sessions open in an OpenCode terminal tab or Desktop window, including idle
-background tabs. With terminal tabs disabled, it mirrors the session on screen. Closing the last
-tab for a session removes it from the live list without archiving it. If a window crashes,
-its entry expires after about two minutes. Sessions launched from Toilet-Pi stay reachable without
-a local tab until archived. To launch a new OpenCode session, select a launcher in the target directory. For Desktop tab tracking, enable the plugin in your global OpenCode config.
-
-Remote prompts are submitted
-with OpenCode's native message IDs and appear in the session as ordinary persisted user messages.
-`steer` and `follow-up` map to OpenCode's native steer and queue delivery. A remote terminate interrupts
-and archives the session; it does not delete its history. Permission prompts appear in the transcript
-and accept `yes <request-id>`, `always <request-id>`, or `no <request-id>`. Include the displayed ID when replying from the browser.
-
-The web transcript shows delivered prompts and completed tool output, including shell commands and
-elapsed time. CLI history and Optchat's `agent_history` read OpenCode's active session context.
-Older messages may be unavailable after compaction, so OpenCode history pages report `complete: false`.
-
-### Connection recovery
-
-The Pi/OMP extension and optchat share the same connection recovery transport:
-
-- Normal system DNS is always tried first. On `EAI_AGAIN` only, a runner can reuse an address from a successful
-  connection to the same hostname that opened or received a pong within the last five minutes. The fallback stays
-  in memory, expires while offline, and does not help a cold start or mask permanent DNS errors.
-- Each connection attempt has a 15-second deadline covering DNS, TCP, TLS and the WebSocket upgrade. Existing
-  ping/pong heartbeats detect connections that stop responding; reconnects use jittered exponential backoff.
-- TLS hostname/certificate verification is unchanged. No public DNS service is contacted as a fallback and no
-  system DNS settings are modified.
-- Diagnostics include DNS fallback use, connection lifetime, last-pong age, retry delays and locally initiated
-  terminations. The extension keeps errors in its status widget when a TUI is attached, without writing over it;
-  headless runners log to stdout.
-
-Reconnects publish a fresh session snapshot without automatically replaying submitted work. The extension still
-stops automatic reconnection when replaced, released, or rejected with policy code `1008`. Setup verification
-keeps its separate five-second timeout and uses fresh DNS rather than the running session's fallback address.
-
-These measures shorten outages; they cannot prevent network failures or Cloudflare Durable Object resets.
-Reload/restart the extension after updating its code. See [optchat](optchat/README.md#connection-recovery) for its
-runner-specific details.
-
-## Claude Code
-
-This repository is also a Claude Code plugin. Installed (`claude plugin install toilet-pi@mrexodia` from
-[mrexodia/claude-marketplace](https://github.com/mrexodia/claude-marketplace)), it mirrors every Claude Code session on
-the machine to the hub live; started with `claude --dangerously-load-development-channels plugin:toilet-pi@mrexodia`,
-a session also takes prompts, permission answers and aborts from the web UI and CLI. See
-[.claude-plugin/README.md](.claude-plugin/README.md).
 
 ## CLI
 
-A compact plain-text CLI supports discovery, model/thinking selection, dispatch, lifecycle control, observation, and history:
+Toilet-Pi includes a plain-text CLI for discovery, model/thinking control, tracked prompt dispatch, settlement waits, and history:
 
 ```bash
-node cli/toilet-pi.js --help
-```
-
-Log in once with a hidden admin-token prompt:
-
-```text
 npx toilet-pi login --server https://toilet.example.com
 npx toilet-pi hosts
+npx toilet-pi sessions
+npx toilet-pi history SESSION --last 6
+npx toilet-pi send SESSION "Run the tests" --wait
 npx toilet-pi logout
 ```
 
-Login saves the server URL and session cookie—not the admin secret—in `~/.pi/agent/toilet-pi-auth.json`. Treat this plaintext file as a secret; it uses owner-only permissions on Unix and inherits directory ACLs on Windows. Logout removes it locally, without revoking copied cookies. Environment credentials remain optional overrides, including scoped orchestrator tokens.
+`login` prompts for the admin token without echoing it and saves a server-bound session cookie (not the admin secret) to `~/.pi/agent/toilet-pi-auth.json`. Environment variables also support short-lived, host/session-scoped orchestrator tokens (`TOILET_PI_ORCHESTRATOR_TOKEN`).
 
-The CLI never reads/modifies machine configuration or implicitly starts a session. `models` returns models **and their supported thinking levels** in one request.
-
-```text
-toilet-pi sessions
-toilet-pi history SESSION --last 6
-toilet-pi resume SESSION --timeout 90
-toilet-pi send SESSION --stdin --wait
-toilet-pi wait SESSION --input INPUT_ID
-```
-
-Tracked prompts include a visible correlation marker. `wait` uses `agent_settled`, not transient idle updates; settlement is not task success. Input IDs are printed before transmission for reconciliation, and mutations are never automatically replayed. OMP's new runtime capabilities remain unverified; unsupported operations fail conservatively.
-
-See [CLI usage and protocol](docs/cli.md) and the [orchestrator implementation plan](docs/orchestrator-cli-plan.md).
-
-## Useful extension commands
-
-```text
-/toilet-pi
-```
-
-Show the available Toilet-Pi subcommands.
-
-```text
-/toilet-pi setup [connect-url]
-```
-
-Enter or replace this machine's connect URL. Omit the URL to open the setup prompt.
-
-```text
-/toilet-pi status
-```
-
-Show the current Toilet-Pi connection status.
-
-To try the extension without installing it permanently:
-
-```bash
-pi -e https://github.com/mrexodia/toilet-pi
-```
+See [docs/cli.md](docs/cli.md) for all commands, exit codes, scoped token issuance, and protocol guarantees.
 
 ## Adding another computer
 
-On every additional computer:
-
-1. Clone the repository with `git clone https://github.com/mrexodia/toilet-pi.git`.
-2. Enter the repository and run `npm run setup`.
-3. Install the extension with `pi install https://github.com/mrexodia/toilet-pi` or `omp plugin install github:mrexodia/toilet-pi`.
-4. Generate a fresh machine URL from **Installation** in the web UI.
-5. Run `/toilet-pi setup <machine-url>` inside pi or OMP.
-6. Keep a connected Pi running, or start `npm run supervisor` if you want inactive-project discovery and resume.
-
-Generate a separate machine URL for each computer.
+1. Clone the repo and run `npm run setup` (only needed if you plan to run `npm run supervisor` or `optchat` locally; Pi/OMP/OpenCode/Claude Code extensions can be installed directly).
+2. Install your agent's extension/plugin as shown in step 4.
+3. Open **Machine setup** in the web UI and generate a fresh machine connect URL for this computer.
+4. Run `/toilet-pi setup <machine-url>` (or configure the Claude Code plugin).
+5. Keep a connected agent running, or start `npm run supervisor` for inactive Pi/OMP session discovery and resume.
 
 ## Cloudflare Workers deployment
 
-First generate a strong server token:
+Generate a strong server token:
 
 ```bash
 node --input-type=module -e "import { randomBytes } from 'node:crypto'; console.log(randomBytes(32).toString('base64url'))"
 ```
 
-Then deploy the server and web UI. Paste the generated token when Wrangler asks for the secret value:
+Store it as a Wrangler secret and deploy:
 
 ```bash
 cd server
@@ -274,13 +200,7 @@ cd ..
 npm run deploy
 ```
 
-After deployment, open:
-
-```text
-https://your-worker.workers.dev/#token=YOUR_SERVER_TOKEN
-```
-
-The shared pi/OMP extension and any optional supervisor still run locally on each connected computer.
+Open `https://your-worker.workers.dev/#token=YOUR_SERVER_TOKEN` in your browser, then use **Machine setup** in the web UI to generate machine connect URLs for your computers.
 
 ## Configuration
 
@@ -288,38 +208,46 @@ Common environment variables:
 
 | Variable | Purpose |
 | --- | --- |
-| `PORT` | Local server port; defaults to `3457` |
+| `PORT` | Local Node server port (default: `3457`) |
+| `HOST` | Local Node server bind address |
 | `TOILET_PI_PUBLIC_URL` | Public URL override for the Node server |
+| `TOILET_PI_TRUST_PROXY` | Set to `1` behind a reverse proxy for `X-Forwarded-Proto` |
 | `TOILET_PI_SERVER_TOKEN` | Fixed admin token instead of the generated local token |
-| `TOILET_PI_HOST_ID` | Custom name for a machine |
-| `TOILET_PI_SESSION_DIR` | Custom pi session directory |
+| `TOILET_PI_PRINT_ADMIN_URL` | Set to `1` to print the Admin login URL on non-TTY/non-localhost starts |
+| `TOILET_PI_HOST_ID` | Custom machine identifier (default: OS hostname) |
+| `TOILET_PI_SERVER_URL` | Machine connect URL override (overrides `toilet-pi.json`) |
+| `TOILET_PI_SESSION_DIR` | Custom Pi session directory |
 | `TOILET_PI_OMP_SESSION_DIR` | Custom OMP session directory |
-| `TOILET_PI_PI_COMMAND` | Path or command used to launch pi |
-| `TOILET_PI_OMP_COMMAND` | Path or command used to launch OMP |
-| `TOILET_PI_DEFAULT_RUNTIME` | Supervisor's default for brand-new sessions; `pi` by default (runner defaults inherit Pi/OMP, or Optchat's `childRuntime`) |
-| `TOILET_PI_DISABLE_LAUNCH` | Set to `1` to disable launching children from a connected runner |
-| `TOILET_PI_SERVER_URL` | Machine connect URL override |
-| `PI_CODING_AGENT_DIR` | Override pi's agent directory |
-| `OMP_CODING_AGENT_DIR` | Override OMP's agent directory for the supervisor |
-
-The supervisor scans both `~/.pi/agent/sessions` and `~/.omp/agent/sessions`, tags each session with its source runtime, and launches the matching command when resuming it. OMP itself also calls its agent-directory variable `PI_CODING_AGENT_DIR`; `OMP_CODING_AGENT_DIR` is a Toilet-Pi supervisor alias that lets pi and OMP use distinct overrides in the same process. On Linux and macOS, the supervisor also follows OMP's active `XDG_DATA_HOME/omp/sessions` layout.
-
-Machine configuration is normally stored in the active agent directory as `toilet-pi.json`. The supervisor checks the default runtime's directory first, then the other runtime.
+| `TOILET_PI_PI_COMMAND` | Executable path or name used to launch Pi |
+| `TOILET_PI_OMP_COMMAND` | Executable path or name used to launch OMP |
+| `TOILET_PI_DEFAULT_RUNTIME` | Supervisor default for brand-new sessions (`pi` or `omp`; default `pi`) |
+| `TOILET_PI_DISABLE_LAUNCH` | Set to `1` to disable launching child sessions from a connected runner |
+| `PI_CODING_AGENT_DIR` | Override Pi's agent directory (default: `~/.pi/agent`) |
+| `OMP_CODING_AGENT_DIR` | Supervisor override for OMP's agent directory (default: `~/.omp/agent`) |
 
 ## Troubleshooting
 
-- **Machine not visible:** keep at least one Toilet-Pi-enabled Pi connected on that machine, or run the optional `npm run supervisor`.
-- **New session will not start:** update/restart the server and the connected runner, confirm the target folder is an existing absolute path, and check that the selected `pi`/`omp` executable (or its `TOILET_PI_*_COMMAND` override) is available to that runner. If startup times out, inspect sessions before retrying.
-- **Interactive session not visible:** confirm the package is installed with `pi list` or `omp plugin list`, then restart the agent or run `/reload`.
-- **Inactive session will not start:** the machine's supervisor must be connected.
-- **Wrong server configured:** run `/toilet-pi` again with a newly generated machine URL.
-- **Remote access fails:** use HTTPS/WSS when exposing Toilet-Pi outside your local network.
+- **Machine not visible:** Keep at least one connected agent running on that machine, or run `npm run supervisor`.
+- **New session won't start:** Confirm the server and launcher are up to date, the target folder is an existing absolute path, and the `pi`/`omp` binary (or `TOILET_PI_*_COMMAND`) is available to the launcher. For OpenCode, select a launcher already in the target directory.
+- **Interactive session not visible:** Check `pi list` / `omp plugin list` (or `opencode.json`), then restart or `/reload`.
+- **Inactive session won't resume:** `npm run supervisor` must be connected on that machine.
+- **Wrong server configured:** Re-run `/toilet-pi setup` with a fresh URL from **Machine setup**.
+- **Remote access fails:** Use HTTPS/WSS outside your local network.
+- **Keeping Pi OAuth tokens fresh on headless machines:** See [scripts/pi-refresh-auth.md](scripts/pi-refresh-auth.md).
 
 ## Security and persistence
 
-Treat the Admin login URL, server token, machine URLs, and orchestrator tokens as secrets. Use HTTPS for remote deployments. Prefer short-lived, host/session-restricted orchestrator grants for automation; see [CLI permissions](docs/cli.md#scoped-orchestrator-tokens). These scopes are not an agent/tool sandbox.
+Treat the Admin login URL, server token, machine connect URLs, `~/.pi/agent/toilet-pi-auth.json`, and orchestrator tokens as secrets. Use HTTPS/WSS for remote deployments, and prefer short-lived, host/session-scoped orchestrator tokens for automation ([docs/cli.md#scoped-orchestrator-tokens](docs/cli.md#scoped-orchestrator-tokens)). Scopes restrict hub API operations, they are not an agent/tool sandbox.
 
-Server session state is held in memory and rebuilt as clients reconnect. Your actual pi and OMP session files remain on their original machines.
+Server state is held in memory and rebuilt automatically as machines and sessions reconnect. Session transcripts stay on their original computers.
+
+## Documentation
+
+- [Architecture & implementation](docs/architecture.md)
+- [CLI & orchestration protocol](docs/cli.md)
+- [Claude Code plugin](.claude-plugin/README.md)
+- [Optchat durable agent](optchat/README.md)
+- [Scheduled Pi OAuth refresh](scripts/pi-refresh-auth.md)
 
 ## License
 

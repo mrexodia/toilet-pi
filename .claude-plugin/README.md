@@ -52,7 +52,7 @@ claude plugin install toilet-pi@mrexodia
 ```
 
 It connects with the machine connect URL that `/toilet-pi setup` saved for pi on this machine. On a machine without
-pi, generate a connect URL in the web UI (**Installation**) and set it as the plugin's option, in Claude Code with
+pi, generate a connect URL in the web UI (**Machine setup**) and set it as the plugin's option, in Claude Code with
 `/plugin` → toilet-pi → configure, or from a shell:
 
 ```bash

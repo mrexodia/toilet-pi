@@ -1,6 +1,6 @@
 # CLI and orchestration protocol
 
-A compact plain-text client of the existing Toilet-Pi broker. Stdout contains results; stderr contains diagnostics. An explicit login can save CLI credentials separately from machine configuration and agent settings. The CLI never reads the server's secret file or calls provider APIs.
+A compact plain-text client of the existing Toilet-Pi broker. Stdout contains results; stderr contains diagnostics. An explicit login can save CLI credentials separately from machine configuration and agent settings. The CLI never reads the server's secret file or calls provider APIs. For the full broker and runner implementation overview, see [architecture.md](architecture.md).
 
 ## Running and authentication
 
@@ -169,11 +169,11 @@ Expand **Session model / thinking**, load models, choose a supported pair, then 
 
 The broker advertises `orchestration_v1` and `scoped_tokens_v1` in `overview.capabilities`.
 
-- Runner `model_control_v1`: existing `session_request`/`session_response`, operations `get_models`, `get_config`, `configure`.
-- Runner `input_tracking_v1`: `control_command` for tracked send/abort/terminate and `session_event.input_status`.
-- Runner `agent_settled_v1`: settlement waits enabled. Gated on optional event registration and known Pi 0.85.1+ (0.x) or 1.1+ (1.x) API generations. Missing/unknown runtime versions are conservative; no busy/idle completion emulation.
-- Runner/supervisor `history_v1`: fresh correlated branch reads.
-- Runner `launch_new_v1`: receives `start_background_session` with `createNew:true`; launches new Pi/OMP sessions, not inactive resume. Optional `runtime: "pi" | "omp"` overrides the launcher's default. A correlated `runner_status:error` fails the pending request; a child's authenticated hello completes it.
+- Runner `model_control_v1`: existing `session_request`/`session_response`, operations `get_models`, `get_config`, `configure` (Pi, OMP, OpenCode, Optchat; not advertised by Claude Code).
+- Runner `input_tracking_v1`: `control_command` for tracked send/abort/terminate and `session_event.input_status` (Pi, OMP, OpenCode, Claude Code, Optchat).
+- Runner `agent_settled_v1`: settlement waits enabled. For Pi, gated on optional event registration and known Pi 0.85.1+ (0.x) or 1.1+ (1.x) API generations; also advertised by OpenCode, Claude Code, and Optchat. Missing/unknown runtime versions are conservative; no busy/idle completion emulation.
+- Runner/supervisor `history_v1`: fresh correlated branch reads (all active runners and the host supervisor).
+- Runner `launch_new_v1`: receives `start_background_session` with `createNew:true`; launches new Pi/OMP sessions (Pi/OMP/Optchat) or new same-directory OpenCode sessions (OpenCode), not inactive resume. Not advertised by Claude Code. Optional `runtime: "pi" | "omp"` overrides the launcher's default where supported. A correlated `runner_status:error` fails the pending request; a child's authenticated hello completes it.
 
 Example client request:
 

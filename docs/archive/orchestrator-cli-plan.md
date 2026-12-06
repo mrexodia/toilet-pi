@@ -29,7 +29,7 @@ Pi 0.85.1 exports `getSupportedThinkingLevels(model)` from `@earendil-works/pi-a
 - [x] Broadcast configuration state and include it in snapshots for other clients, without changing existing model field semantics.
 - [x] Unit tests and isolated CLI -> WebSocket -> hub -> fake runner integration tests, including auth, invalid input, busy state, timeout, owner replacement, and concurrent clients.
 
-Implemented in `cli/`, `model-control.js`, the shared protocol/server core, and `toilet-pi.ts`. Usage and wire examples are in [cli.md](cli.md). Tests also load the actual extension with a fake context and an isolated socket to exercise capability advertisement, configuration queries, local thinking events, and busy rejection. Native Pi APIs were inspected locally; no live Pi session was probed. OMP enumeration/mutation certification remains deferred. Native setters are not transactional, and broker timeout cannot cancel a hung setter; these limitations are explicit in CLI documentation.
+Implemented in `cli/`, `model-control.js`, the shared protocol/server core, and `toilet-pi.ts`. Usage and wire examples are in [cli.md](../cli.md). Tests also load the actual extension with a fake context and an isolated socket to exercise capability advertisement, configuration queries, local thinking events, and busy rejection. Native Pi APIs were inspected locally; no live Pi session was probed. OMP enumeration/mutation certification remains deferred. Native setters are not transactional, and broker timeout cannot cancel a hung setter; these limitations are explicit in CLI documentation.
 
 ### 2. Work dispatch and reliable lifecycle — implemented
 
@@ -72,7 +72,7 @@ Persistent login/logout was subsequently requested and implemented: hidden token
 
 ## Verification and iteration
 
-Verification passed: `npm test` (51 tests), `npm run check --prefix server`, `npm test --prefix server` (52 tests), `npm run build --prefix server`, `git diff --check`, and offline CLI help. The suites cover real extension routing with fake contexts, tracked dispatch, immediate settlement/read-side reconnect, permission denial/expiry, cross-host forgery, history branches/partial files, UI controls, and Node/Cloudflare adapters. No live session, user credential/configuration, real agent process, or provider API is used. See [CLI documentation](cli.md) for the exact guarantees, limits, and compatibility matrix.
+Verification passed: `npm test` (51 tests), `npm run check --prefix server`, `npm test --prefix server` (52 tests), `npm run build --prefix server`, `git diff --check`, and offline CLI help. The suites cover real extension routing with fake contexts, tracked dispatch, immediate settlement/read-side reconnect, permission denial/expiry, cross-host forgery, history branches/partial files, UI controls, and Node/Cloudflare adapters. No live session, user credential/configuration, real agent process, or provider API is used. See [CLI documentation](../cli.md) for the exact guarantees, limits, and compatibility matrix.
 
 Run root Node tests, server typecheck, and server Vitest tests after each coherent slice. Add negative/race tests before expanding operations. Keep browser wire compatibility through additive fields/messages. Test isolated end-to-end behavior through the real server core and authentication helpers, with fake Pi APIs and loopback-only servers. Mark completed work and record remaining limitations here.
 

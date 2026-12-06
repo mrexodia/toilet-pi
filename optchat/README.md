@@ -122,7 +122,7 @@ Logs include fallback use, reconnect delay, connection lifetime, last-pong age a
 
 These measures improve recovery; they cannot prevent network outages or Cloudflare Durable Object resets. If DNS
 failures continue, investigate the host's resolver, VPN and network. For fewer platform-driven resets, the existing
-Node server on a stable always-on host is an alternative to the Cloudflare Worker (see [quickstart](../docs/quickstart.md));
+Node server on a stable always-on host is an alternative to the Cloudflare Worker (see [README](../README.md#quick-start));
 WebSocket clients still need reconnect support in either deployment.
 
 ## See the memory
@@ -163,6 +163,8 @@ Options and environment variables, each overriding `optchat.json` for one run:
 | `--child-runtime pi\|omp` | `OPTCHAT_CHILD_RUNTIME` | default runtime for new child sessions; Pi when absent |
 
 ## How it is built
+
+For how Optchat fits into the broader Toilet-Pi hub and runner architecture, see [docs/architecture.md](../docs/architecture.md).
 
 - `src/optchat/tree.ts`: the tree, the view and its merge order (the rollback push of optchat.md 3.1), as pure code.
 - `src/optchat/docs.ts`: the memory's durable state as pi-durable documents: the chat state, one small document per
