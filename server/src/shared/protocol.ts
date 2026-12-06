@@ -360,37 +360,6 @@ export interface InputMessage {
   text?: string
 }
 
-export interface AbortMessage {
-  type: 'abort'
-  sessionGuid?: string
-}
-
-export interface TerminateSessionMessage {
-  type: 'terminate_session'
-  sessionGuid?: string
-}
-
-export interface StartBackgroundSessionMessage {
-  type: 'start_background_session'
-  hostId?: string | null
-  sessionGuid: string
-  sessionFile?: string | null
-  cwd?: string | null
-  requestId?: string | null
-}
-
-export interface CreateBackgroundSessionMessage {
-  type: 'create_background_session'
-  hostId: string
-  requestId?: string | null
-  cwd?: string | null
-}
-
-export interface RefreshHostSessionsMessage {
-  type: 'refresh_host_sessions'
-  hostId: string
-}
-
 export interface HostSessionsMessage {
   type: 'host_sessions'
   hostId: string
@@ -454,11 +423,6 @@ export type ClientMessage =
   | HelloMessage
   | AttachMessage
   | InputMessage
-  | AbortMessage
-  | TerminateSessionMessage
-  | StartBackgroundSessionMessage
-  | CreateBackgroundSessionMessage
-  | RefreshHostSessionsMessage
   | HostSessionsMessage
   | SessionSnapshotDataEnvelope
   | SessionSnapshotErrorMessage
@@ -506,43 +470,14 @@ export interface SessionMetaMessage {
   busy: boolean
 }
 
-export interface LaunchStatusMessage {
-  type: 'launch_status'
-  requestId: string
-  status: string | null | undefined
-  sessionGuid: string | null
-  error: string | null
-}
-
-export interface BackgroundSessionStartedMessage {
-  type: 'background_session_started'
-  requestId: string
-  sessionGuid: string
-  hostId: string | null
-  hostname: string | null
-  cwd: string | null
-}
-
 export interface InputCommandMessage {
   type: 'input'
   text: string
   inputId: string
 }
 
-export interface AbortCommandMessage {
-  type: 'abort'
-}
-
 export interface AbortAndReleaseMessage {
   type: 'abort_and_release'
-}
-
-export interface TerminateSessionCommandMessage {
-  type: 'terminate_session'
-}
-
-export interface ListSessionsMessage {
-  type: 'list_sessions'
 }
 
 export interface ReadSessionSnapshotMessage {
@@ -579,13 +514,8 @@ export type ServerMessage =
   | OverviewMessage
   | SessionSnapshotMessage
   | SessionMetaMessage
-  | LaunchStatusMessage
-  | BackgroundSessionStartedMessage
   | InputCommandMessage
-  | AbortCommandMessage
   | AbortAndReleaseMessage
-  | TerminateSessionCommandMessage
-  | ListSessionsMessage
   | ReadSessionSnapshotMessage
   | StartBackgroundSessionCommandMessage
   | SessionEventMessage
@@ -888,27 +818,6 @@ export function parseClientMessage(raw: unknown): ClientMessage {
       return isBoundedId(raw.sessionGuid) && typeof raw.text === 'string' && textEncoder.encode(raw.text).length <= MAX_LEGACY_INPUT_BYTES
         ? parsedMessage(raw)
         : invalidClientMessage(raw, messageType, 'input requires string sessionGuid and text fields')
-    case 'abort':
-    case 'terminate_session':
-      return isBoundedId(raw.sessionGuid)
-        ? parsedMessage(raw)
-        : invalidClientMessage(raw, messageType, `${messageType}.sessionGuid must be a non-empty string`)
-    case 'start_background_session':
-      return isBoundedId(raw.sessionGuid) &&
-        isOptionalBoundedId(raw.hostId) &&
-        isOptionalString(raw.sessionFile) &&
-        isOptionalString(raw.cwd) &&
-        isOptionalString(raw.requestId)
-        ? parsedMessage(raw)
-        : invalidClientMessage(raw, messageType, 'start_background_session contains invalid fields')
-    case 'create_background_session':
-      return isBoundedId(raw.hostId) && isNonEmptyString(raw.cwd) && isOptionalString(raw.requestId)
-        ? parsedMessage(raw)
-        : invalidClientMessage(raw, messageType, 'create_background_session requires hostId and cwd')
-    case 'refresh_host_sessions':
-      return isBoundedId(raw.hostId)
-        ? parsedMessage(raw)
-        : invalidClientMessage(raw, messageType, 'refresh_host_sessions.hostId must be a non-empty string')
     case 'host_sessions':
       return isBoundedId(raw.hostId) &&
         (raw.sessions === undefined ||

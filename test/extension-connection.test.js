@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import test from "node:test";
 import WebSocket, { WebSocketServer } from "ws";
-import { createRunnerSocketFactory } from "../runner-socket.js";
+import { createRunnerConnection, createRunnerSocketFactory } from "../runner-socket.js";
 
 async function until(predicate) {
   const deadline = Date.now() + 5000;
@@ -41,7 +41,7 @@ async function fixture(t, { timeoutMs = 200 } = {}) {
 
   // Inject only the transport dependencies; exercise the actual extension, shared socket factory and real sockets.
   const key = `toilet-pi-connection-test-${randomUUID()}`;
-  globalThis[Symbol.for(key)] = (options) => {
+  const makeFactory = (options) => {
     const create = createRunnerSocketFactory({
       ...options,
       connectTimeoutMs: timeoutMs,
@@ -58,9 +58,19 @@ async function fixture(t, { timeoutMs = 200 } = {}) {
       return ws;
     };
   };
+  globalThis[Symbol.for(key)] = {
+    createRunnerSocketFactory: makeFactory,
+    createRunnerConnection: (options) => createRunnerConnection({
+      ...options,
+      createSocket: options.createSocket ?? makeFactory({ log: (text) => options.log?.(`WebSocket ${text}`) }),
+    }),
+  };
   const hooks = registerHooks({ resolve(specifier, context, next) {
     if (specifier === "./runner-socket.js" && context.parentURL?.includes("/toilet-pi.ts")) {
-      return { url: `data:text/javascript,${encodeURIComponent(`export const createRunnerSocketFactory = globalThis[Symbol.for(${JSON.stringify(key)})];`)}`, shortCircuit: true };
+      return {
+        url: `data:text/javascript,${encodeURIComponent(`const m = globalThis[Symbol.for(${JSON.stringify(key)})]; export const createRunnerSocketFactory = m.createRunnerSocketFactory; export const createRunnerConnection = m.createRunnerConnection;`)}`,
+        shortCircuit: true,
+      };
     }
     if (specifier === "@earendil-works/pi-coding-agent") {
       return { url: "data:text/javascript,export const VERSION = '1.3.0'", shortCircuit: true };

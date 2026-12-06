@@ -7,6 +7,35 @@ declare module "*/runner-socket.js" {
 		now?: () => number;
 		connectTimeoutMs?: number;
 	}): (url: string) => import("ws").default;
+	export interface RunnerConnection {
+		connect(force?: boolean, forceReason?: string): Promise<void>;
+		disconnect(reason?: string): void;
+		scheduleReconnect(explicitDelayMs?: number | null): void;
+		send(payload: unknown): boolean;
+		isOpen(): boolean;
+		getSocket(): import("ws").default | null;
+		getAttempt(): number;
+		resetAttempt(): void;
+	}
+	export function createRunnerConnection(options: {
+		createSocket?: (url: string) => import("ws").default;
+		getUrl: () => string | null | undefined | Promise<string | null | undefined>;
+		canConnect?: () => boolean;
+		onBeforeConnect?: (info: { attempt: number; url: string }) => void;
+		onOpen?: (socket: import("ws").default) => void | Promise<void>;
+		onMessage?: (message: Record<string, unknown>, socket: import("ws").default) => void | Promise<void>;
+		onClose?: (info: { code: number; reason: string; lifetimeMs: number; lastPongAgeMs: number | null }) => number | false | void | Promise<number | false | void>;
+		onMissingUrl?: () => number | boolean | void | Promise<number | boolean | void>;
+		onError?: (error: unknown, phase: string) => void;
+		onSendError?: (error: unknown) => void;
+		onReconnectScheduled?: (delayMs: number) => void;
+		log?: (text: string) => void;
+		pingMs?: number;
+		pongMs?: number;
+		maxReconnectMs?: number;
+		uptimeResetMs?: number;
+		unrefTimers?: boolean;
+	}): RunnerConnection;
 }
 
 declare module "*/background-launcher.js" {

@@ -1,16 +1,13 @@
 import {
-  ADMIN_COOKIE_MAX_AGE_SECONDS,
-  ADMIN_COOKIE_NAME,
-  clearCookie,
-  createAdminSessionToken,
-  createMachineToken,
-  getConnectionAuthFromToken,
-  hasMatchingToken,
-  serializeCookie,
-  verifyAdminSessionCookie,
-} from '../shared/auth.js'
+  applySecurityHeaders,
+  authorizeWebSocketCredentials,
+  createMessageQueue,
+  handleAuthEndpoint,
+  MAX_AUTH_BODY_BYTES,
+  safeGetOrigin,
+  type AuthEndpoint,
+} from '../shared/http.js'
 import { createServerCore } from '../shared/server-core.js'
-import { authenticateOrchestratorHeader, issueOrchestratorToken } from '../shared/orchestrator-auth.js'
 import type { ServerConfig, ServerCore, Timers } from '../shared/types.js'
 import { createCloudflareTransport } from './transport.js'
 
@@ -18,7 +15,14 @@ const DEFAULT_WS_PATH = '/ws'
 const DEFAULT_CF_HISTORY_BYTES = 768 * 1024
 const MAX_CF_HISTORY_BYTES = 900 * 1024
 const DEFAULT_CF_MAX_INACTIVE_HISTORY_BYTES = 16 * 1024 * 1024
-const MAX_AUTH_BODY_BYTES = 16 * 1024
+
+const AUTH_SUFFIXES: ReadonlyArray<[string, AuthEndpoint]> = [
+  ['/auth/login', 'login'],
+  ['/auth/logout', 'logout'],
+  ['/auth/status', 'status'],
+  ['/auth/orchestrator-token', 'orchestrator-token'],
+  ['/auth/machine-token', 'machine-token'],
+]
 
 interface AssetFetcher {
   fetch(request: Request): Promise<Response>
@@ -55,7 +59,7 @@ export class ToiletPiHub {
   private readonly env: Env
   private readonly config: ServerConfig
   private readonly connections = new Map<string, WebSocket>()
-  private readonly messageQueues = new Map<string, Promise<void>>()
+  private readonly messages: ReturnType<typeof createMessageQueue>
 
   constructor(_state: unknown, env: Env) {
     this.env = env
@@ -81,6 +85,13 @@ export class ToiletPiHub {
     }
 
     this.core = createServerCore(createCloudflareTransport(this.connections), timers, this.config)
+    this.messages = createMessageQueue(
+      (connId, payload) => this.core.onMessage(connId, payload),
+      (connId, error) =>
+        console.log(
+          `[${new Date().toISOString()}] message handling failed for ${connId}: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+    )
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -90,7 +101,14 @@ export class ToiletPiHub {
       return plainTextResponse('Expected WebSocket upgrade', 426)
     }
 
-    const auth = await authorizeWebSocketRequest(request, this.env.TOILET_PI_SERVER_TOKEN)
+    const url = new URL(request.url)
+    const auth = await authorizeWebSocketCredentials({
+      serverToken: this.env.TOILET_PI_SERVER_TOKEN,
+      authorization: request.headers.get('authorization'),
+      queryToken: url.searchParams.get('token'),
+      originAllowed: isAllowedWebSocketOrigin(request),
+      cookieHeader: request.headers.get('cookie'),
+    })
     if (!auth) {
       return plainTextResponse('Unauthorized', 401)
     }
@@ -113,26 +131,12 @@ export class ToiletPiHub {
 
   private attachSocket(connId: string, ws: AcceptedWebSocket): void {
     ws.addEventListener('message', (event) => {
-      const payload = decodeWebSocketMessage((event as MessageEvent).data)
-      const previous = this.messageQueues.get(connId) || Promise.resolve()
-      const next = previous
-        .then(() => this.core.onMessage(connId, payload))
-        .catch((error) => {
-          console.log(
-            `[${new Date().toISOString()}] message handling failed for ${connId}: ${error instanceof Error ? error.message : String(error)}`,
-          )
-        })
-        .finally(() => {
-          if (this.messageQueues.get(connId) === next) {
-            this.messageQueues.delete(connId)
-          }
-        })
-      this.messageQueues.set(connId, next)
+      this.messages.enqueue(connId, decodeWebSocketMessage((event as MessageEvent).data))
     })
 
     ws.addEventListener('close', (event) => {
       this.connections.delete(connId)
-      this.messageQueues.delete(connId)
+      this.messages.clear(connId)
       this.core.onClose(connId)
       const close = event as CloseEvent
       console.log(
@@ -150,7 +154,7 @@ export class ToiletPiHub {
       const message = error instanceof Error ? error.message : 'WebSocket error'
       console.log(`[${new Date().toISOString()}] socket error: ${message}`)
       this.connections.delete(connId)
-      this.messageQueues.delete(connId)
+      this.messages.clear(connId)
       this.core.onClose(connId)
     })
   }
@@ -166,33 +170,27 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url)
 
-    if (url.pathname.endsWith('/auth/login')) {
-      return handleLoginRequest(request, env)
-    }
-
-    if (url.pathname.endsWith('/auth/logout')) {
-      return handleLogoutRequest(request, env)
-    }
-
-    if (url.pathname.endsWith('/auth/status')) {
-      return handleStatusRequest(request, env)
-    }
-
-    if (url.pathname.endsWith('/auth/orchestrator-token')) {
-      if (request.method !== 'POST') return methodNotAllowedResponse('POST')
-      const bodyResult = await readRequestBodyLimited(request, MAX_AUTH_BODY_BYTES)
-      if (bodyResult.ok === false) return jsonResponse({ message: 'Request too large' }, 413)
-      const result = await issueOrchestratorToken(
-        env.TOILET_PI_SERVER_TOKEN,
-        request.headers.get('cookie'),
-        isAllowedWebSocketOrigin(request),
-        bodyResult.body,
-      )
-      return jsonResponse(result.data, result.status)
-    }
-
-    if (url.pathname.endsWith('/auth/machine-token')) {
-      return handleMachineTokenRequest(request, env)
+    for (const [suffix, endpoint] of AUTH_SUFFIXES) {
+      if (url.pathname.endsWith(suffix)) {
+        const result = await handleAuthEndpoint(endpoint, {
+          method: request.method,
+          serverToken: env.TOILET_PI_SERVER_TOKEN,
+          cookieHeader: request.headers.get('cookie'),
+          originAllowed: isAllowedWebSocketOrigin(request),
+          isSecure: url.protocol === 'https:',
+          contentType: request.headers.get('content-type'),
+          readBody: () => readRequestBodyLimited(request, MAX_AUTH_BODY_BYTES),
+          randomId: () => globalThis.crypto?.randomUUID?.() || `machine-${Date.now()}-${Math.random()}`,
+        })
+        if (result.kind === 'method-not-allowed') {
+          return methodNotAllowedResponse(result.allow)
+        }
+        return jsonResponse(
+          result.data,
+          result.status,
+          result.setCookie ? { 'Set-Cookie': result.setCookie } : {},
+        )
+      }
     }
 
     if (isWebSocketRequest(request) && url.pathname.endsWith(DEFAULT_WS_PATH)) {
@@ -203,113 +201,6 @@ export default {
     const assetResponse = await env.ASSETS.fetch(request)
     return withSecurityHeaders(assetResponse)
   },
-}
-
-async function handleLoginRequest(request: Request, env: Env): Promise<Response> {
-  if (request.method !== 'POST') {
-    return methodNotAllowedResponse('POST')
-  }
-
-  const tokenResult = await extractTokenFromRequest(request)
-  if (tokenResult.tooLarge) {
-    return jsonResponse({ ok: false, message: 'Payload too large' }, 413)
-  }
-  if (!hasMatchingToken(env.TOILET_PI_SERVER_TOKEN, tokenResult.token)) {
-    return jsonResponse({ ok: false, message: 'Unauthorized' }, 401)
-  }
-
-  const sessionToken = await createAdminSessionToken(env.TOILET_PI_SERVER_TOKEN, {
-    expiresInSeconds: ADMIN_COOKIE_MAX_AGE_SECONDS,
-  })
-
-  return jsonResponse(
-    { ok: true },
-    200,
-    {
-      'Set-Cookie': serializeCookie(ADMIN_COOKIE_NAME, sessionToken, {
-        path: '/',
-        httpOnly: true,
-        secure: new URL(request.url).protocol === 'https:',
-        sameSite: 'Strict',
-        maxAge: ADMIN_COOKIE_MAX_AGE_SECONDS,
-      }),
-    },
-  )
-}
-
-async function handleLogoutRequest(request: Request, _env: Env): Promise<Response> {
-  if (request.method !== 'POST') {
-    return methodNotAllowedResponse('POST')
-  }
-
-  if (!isAllowedWebSocketOrigin(request)) {
-    return jsonResponse({ ok: false, message: 'Forbidden' }, 403)
-  }
-
-  return jsonResponse(
-    { ok: true },
-    200,
-    {
-      'Set-Cookie': clearCookie(ADMIN_COOKIE_NAME, {
-        path: '/',
-        httpOnly: true,
-        secure: new URL(request.url).protocol === 'https:',
-        sameSite: 'Strict',
-      }),
-    },
-  )
-}
-
-async function handleStatusRequest(request: Request, env: Env): Promise<Response> {
-  if (request.method !== 'GET') {
-    return methodNotAllowedResponse('GET')
-  }
-
-  const auth = await verifyAdminSessionCookie(
-    env.TOILET_PI_SERVER_TOKEN,
-    request.headers.get('cookie'),
-    ADMIN_COOKIE_NAME,
-  )
-
-  return jsonResponse({ authenticated: auth?.kind === 'admin' }, 200)
-}
-
-async function handleMachineTokenRequest(request: Request, env: Env): Promise<Response> {
-  if (request.method !== 'POST') {
-    return methodNotAllowedResponse('POST')
-  }
-
-  if (!isAllowedWebSocketOrigin(request)) {
-    return jsonResponse({ ok: false, message: 'Forbidden' }, 403)
-  }
-
-  const auth = await verifyAdminSessionCookie(
-    env.TOILET_PI_SERVER_TOKEN,
-    request.headers.get('cookie'),
-    ADMIN_COOKIE_NAME,
-  )
-  if (auth?.kind !== 'admin') {
-    return jsonResponse({ ok: false, message: 'Unauthorized' }, 401)
-  }
-
-  const machineToken = await createMachineToken(
-    env.TOILET_PI_SERVER_TOKEN,
-    globalThis.crypto?.randomUUID?.() || `machine-${Date.now()}-${Math.random()}`,
-  )
-
-  return jsonResponse({ token: machineToken }, 200)
-}
-
-async function authorizeWebSocketRequest(request: Request, expectedAdminToken: string) {
-  const authorization = request.headers.get('authorization')
-  if (authorization) return authenticateOrchestratorHeader(expectedAdminToken, authorization)
-  const url = new URL(request.url)
-  const bearerAuth = await getConnectionAuthFromToken(expectedAdminToken, url.searchParams.get('token'))
-  if (bearerAuth?.kind === 'machine') return bearerAuth
-  if (bearerAuth) return null
-
-  if (!isAllowedWebSocketOrigin(request)) return null
-  return verifyAdminSessionCookie(expectedAdminToken, request.headers.get('cookie'), ADMIN_COOKIE_NAME)
 }
 
 function isWebSocketRequest(request: Request): boolean {
@@ -391,49 +282,10 @@ async function readRequestBodyLimited(
   return { ok: true, body: new TextDecoder().decode(bytes) }
 }
 
-async function extractTokenFromRequest(
-  request: Request,
-): Promise<{ token: string | null; tooLarge: boolean }> {
-  const contentType = request.headers.get('content-type') || ''
-  const bodyResult = await readRequestBodyLimited(request, MAX_AUTH_BODY_BYTES)
-  if (bodyResult.ok === false) {
-    return { token: null, tooLarge: true }
-  }
-  const body = bodyResult.body
-
-  if (contentType.includes('application/json')) {
-    try {
-      const parsed = JSON.parse(body)
-      return { token: typeof parsed?.token === 'string' ? parsed.token : null, tooLarge: false }
-    } catch {
-      return { token: null, tooLarge: false }
-    }
-  }
-
-  if (contentType.includes('application/x-www-form-urlencoded')) {
-    return { token: new URLSearchParams(body).get('token'), tooLarge: false }
-  }
-
-  try {
-    const parsed = JSON.parse(body)
-    return { token: typeof parsed?.token === 'string' ? parsed.token : null, tooLarge: false }
-  } catch {
-    return { token: new URLSearchParams(body).get('token'), tooLarge: false }
-  }
-}
-
 function isAllowedWebSocketOrigin(request: Request): boolean {
   const origin = request.headers.get('origin')
   if (!origin) return false
   return safeGetOrigin(origin) === new URL(request.url).origin
-}
-
-function safeGetOrigin(value: string): string | null {
-  try {
-    return new URL(value).origin
-  } catch {
-    return null
-  }
 }
 
 function withSecurityHeaders(response: Response): Response {
@@ -477,24 +329,4 @@ function methodNotAllowedResponse(allowedMethod: string): Response {
   })
   applySecurityHeaders(headers)
   return new Response('Method not allowed', { status: 405, headers })
-}
-
-function applySecurityHeaders(headers: Headers): void {
-  headers.set(
-    'Content-Security-Policy',
-    [
-      "default-src 'self'",
-      "script-src 'self'",
-      "style-src 'self' 'unsafe-inline'",
-      "img-src 'self' data:",
-      "connect-src 'self' ws: wss:",
-      "object-src 'none'",
-      "base-uri 'none'",
-      "frame-ancestors 'none'",
-      "form-action 'self'",
-    ].join('; '),
-  )
-  headers.set('Referrer-Policy', 'no-referrer')
-  headers.set('X-Content-Type-Options', 'nosniff')
-  headers.set('X-Frame-Options', 'DENY')
 }

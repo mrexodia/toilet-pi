@@ -71,4 +71,23 @@ describe('runner-based browser launch', () => {
       expect(w.document.getElementById('new-session-btn').disabled).toBe(true)
     } finally { dom.window.close() }
   })
+  it('uses correlated control_request for browser abort and close-session actions', () => {
+    const { dom, w } = fixture()
+    try {
+      w.__test.handleMessage({ type: 'session_meta', sessionGuid: 'entry', owner: 'interactive', busy: true })
+      w.document.getElementById('abort-btn').click()
+      const abortReq = w.__sent.find(m => m.type === 'control_request' && m.operation === 'abort')
+      expect(abortReq).toMatchObject({ operation: 'abort', sessionGuid: 'entry' })
+      w.__test.handleMessage({ type: 'control_response', requestId: abortReq.requestId, success: false,
+        error: { code: 'inactive', message: 'Runner disconnected' } })
+      expect(w.document.getElementById('notice-bar').textContent).toContain('Runner disconnected')
+
+      w.document.getElementById('confirm-submit-btn').click()
+      const termReq = w.__sent.find(m => m.type === 'control_request' && m.operation === 'terminate')
+      expect(termReq).toMatchObject({ operation: 'terminate', sessionGuid: 'entry' })
+      w.__test.handleMessage({ type: 'control_response', requestId: termReq.requestId, success: true,
+        data: { sessionGuid: 'entry', status: 'requested' } })
+      expect(w.document.getElementById('notice-bar').textContent).toContain('Closing')
+    } finally { dom.window.close() }
+  })
 })

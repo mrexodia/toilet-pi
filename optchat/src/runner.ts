@@ -29,13 +29,10 @@ import { buildConnectUrl, parseToiletPiInput, readToiletPiConfig, redactUrlToken
 import type { Agent } from "./host.ts";
 import { timestampLog } from "./log.ts";
 import { contentText, NOTE_KIND } from "./optchat/memory.ts";
-import { createRunnerSocketFactory } from "../../runner-socket.js";
+import { createRunnerConnection, type RunnerConnection } from "../../runner-socket.js";
 import { StreamedMessage } from "./stream.ts";
 
 const context = BACKGROUND_CONTEXT;
-const PING_MS = 25_000;
-const PONG_MS = 10_000;
-const MAX_RECONNECT_MS = 30_000;
 const MAX_TEXT_BYTES = 50 * 1024;
 const HELLO_ENTRIES = 300;
 
@@ -139,7 +136,7 @@ export class Runner {
 	readonly #name: string | undefined;
 	readonly #log: (text: string) => void;
 	readonly #connectUrlOption: string | undefined;
-	readonly #createSocket: (url: string) => WebSocket;
+	readonly #connection: RunnerConnection;
 	#launchUrl: string | undefined;
 	readonly #launchEnabled = process.env.TOILET_PI_DISABLE_LAUNCH !== "1";
 	readonly #launcher = createBackgroundLauncher({
@@ -151,14 +148,7 @@ export class Runner {
 		extensionPath: fileURLToPath(new URL("../../toilet-pi.ts", import.meta.url)),
 	});
 	#identity: Identity | undefined;
-	#ws: WebSocket | undefined;
 	#stopped = false;
-	#reconnectAttempt = 0;
-	#reconnectTimer: NodeJS.Timeout | undefined;
-	#heartbeat: NodeJS.Timeout | undefined;
-	#pongTimeout: NodeJS.Timeout | undefined;
-	#connectedAt = 0;
-	#lastPongAt = 0;
 	#busy = false;
 	#startingTurn: Promise<void> | undefined;
 	#pendingConfig: Promise<void> = Promise.resolve();
@@ -195,7 +185,47 @@ export class Runner {
 		const log = options.log ?? ((text: string) => console.error(text));
 		this.#log = (text) => log(timestampLog(text));
 		this.#connectUrlOption = options.connectUrl;
-		this.#createSocket = createRunnerSocketFactory({ log: (text) => this.#log(`toilet-pi: ${text}`) });
+		this.#connection = createRunnerConnection({
+			log: (text) => this.#log(`toilet-pi: ${text}`),
+			canConnect: () => !this.#stopped,
+			getUrl: () => this.#connectUrl(),
+			onMissingUrl: () => {
+				this.#log("toilet-pi: no connect URL; run `/toilet-pi setup <url>` in pi, or set TOILET_PI_SERVER_URL");
+				return true;
+			},
+			onBeforeConnect: ({ attempt, url }) => {
+				this.#log(`toilet-pi: connecting to ${redactUrlTokens(url)}${attempt > 0 ? ` (attempt ${attempt + 1})` : ""}`);
+				this.#launchUrl = url;
+			},
+			onOpen: (ws) => {
+				this.#log(`toilet-pi: connected as ${this.#name ?? "(unnamed)"} (${this.#identity?.sessionGuid})`);
+				void this.#sendHello(ws).catch((error) =>
+					this.#log(`toilet-pi: hello failed: ${error instanceof Error ? error.message : String(error)}`),
+				);
+			},
+			onMessage: (message) => this.#onServerMessage(message),
+			onClose: ({ code, reason, lifetimeMs, lastPongAgeMs }) => {
+				this.#log(`toilet-pi: disconnected (${code}${reason ? `: ${reason}` : ""}); connected for ${lifetimeMs}ms; last pong ${lastPongAgeMs !== null ? `${lastPongAgeMs}ms ago` : "not received"}`);
+				for (const input of this.#inputs.values()) {
+					if (input.state === "submitted" && !input.waiting) input.state = "unknown";
+				}
+				if (this.#stopped) return false;
+				if (reason === "replaced") {
+					this.#log("toilet-pi: another runner connected with this session id; reconnecting in a minute");
+					return 60_000;
+				}
+			},
+			onReconnectScheduled: (delayMs) => {
+				this.#log(`toilet-pi: reconnecting in ${delayMs}ms`);
+			},
+			onError: (error, phase) => {
+				const msg = error instanceof Error ? error.message : String(error);
+				this.#log(phase === "socket" ? `toilet-pi: socket error: ${msg}` : phase === "reconnect" ? `toilet-pi: reconnect failed: ${msg}` : `toilet-pi: ${msg}`);
+			},
+			onSendError: (error) => {
+				this.#log(`toilet-pi: send failed; terminating socket: ${error instanceof Error ? error.message : String(error)}`);
+			},
+		});
 	}
 
 	get sessionGuid(): string | undefined {
@@ -259,17 +289,8 @@ export class Runner {
 
 	async stop(): Promise<void> {
 		this.#stopped = true;
-		if (this.#reconnectTimer !== undefined) clearTimeout(this.#reconnectTimer);
-		this.#clearHeartbeat();
 		await this.#events?.stop().catch(() => {});
-		const ws = this.#ws;
-		this.#ws = undefined;
-		if (ws !== undefined) {
-			// Keep transport cleanup listeners (including the connection deadline) alive.
-			ws.removeAllListeners("message");
-			ws.on("error", () => {});
-			ws.close(1000, "shutdown");
-		}
+		this.#connection.disconnect("shutdown");
 	}
 
 	async #loadIdentity(): Promise<Identity> {
@@ -302,123 +323,11 @@ export class Runner {
 	// --- the socket
 
 	async #connect(): Promise<void> {
-		if (this.#stopped || this.#ws !== undefined) return;
-		const url = await this.#connectUrl();
-		if (this.#stopped || this.#ws !== undefined) return;
-		if (url === undefined) {
-			this.#log("toilet-pi: no connect URL; run `/toilet-pi setup <url>` in pi, or set TOILET_PI_SERVER_URL");
-			this.#scheduleReconnect();
-			return;
-		}
-		this.#log(`toilet-pi: connecting to ${redactUrlTokens(url)}${this.#reconnectAttempt > 0 ? ` (attempt ${this.#reconnectAttempt + 1})` : ""}`);
-		this.#launchUrl = url;
-		this.#lastPongAt = 0;
-		const ws = this.#createSocket(url);
-		this.#ws = ws;
-		ws.on("open", () => {
-			if (this.#ws !== ws) return;
-			this.#connectedAt = Date.now();
-			this.#startHeartbeat(ws);
-			this.#log(`toilet-pi: connected as ${this.#name ?? "(unnamed)"} (${this.#identity?.sessionGuid})`);
-			void this.#sendHello(ws).catch((error) =>
-				this.#log(`toilet-pi: hello failed: ${error instanceof Error ? error.message : String(error)}`),
-			);
-		});
-		ws.on("message", (data) => {
-			if (this.#ws !== ws) return;
-			let message: Record<string, unknown>;
-			try {
-				message = JSON.parse(String(data));
-			} catch {
-				return;
-			}
-			void this.#onServerMessage(message).catch((error) => this.#log(`toilet-pi: ${error instanceof Error ? error.message : String(error)}`));
-		});
-		ws.on("close", (code, reason) => {
-			if (this.#ws !== ws) return;
-			this.#ws = undefined;
-			this.#clearHeartbeat();
-			const lifetime = this.#connectedAt ? Date.now() - this.#connectedAt : 0;
-			this.#connectedAt = 0;
-			if (lifetime >= 30_000) this.#reconnectAttempt = 0;
-			const why = reason.toString();
-			this.#log(`toilet-pi: disconnected (${code}${why ? `: ${why}` : ""}); connected for ${lifetime}ms; last pong ${this.#lastPongAt ? `${Date.now() - this.#lastPongAt}ms ago` : "not received"}`);
-			for (const input of this.#inputs.values()) {
-				if (input.state === "submitted" && !input.waiting) input.state = "unknown";
-			}
-			if (this.#stopped) return;
-			if (why === "replaced") {
-				this.#log("toilet-pi: another runner connected with this session id; reconnecting in a minute");
-				this.#scheduleReconnect(60_000);
-				return;
-			}
-			this.#scheduleReconnect();
-		});
-		ws.on("error", (error) => {
-			if (this.#ws === ws) this.#log(`toilet-pi: socket error: ${error.message}`);
-		});
-	}
-
-	#scheduleReconnect(delay?: number): void {
-		if (this.#reconnectTimer !== undefined || this.#stopped) return;
-		const base = delay ?? Math.min(MAX_RECONNECT_MS, 1000 * 2 ** Math.min(this.#reconnectAttempt, 5));
-		const ms = Math.round(base * (0.8 + Math.random() * 0.4));
-		this.#log(`toilet-pi: reconnecting in ${ms}ms`);
-		this.#reconnectTimer = setTimeout(() => {
-			this.#reconnectTimer = undefined;
-			this.#reconnectAttempt += 1;
-			void this.#connect().catch((error) => {
-				this.#log(`toilet-pi: reconnect failed: ${error instanceof Error ? error.message : String(error)}`);
-				this.#scheduleReconnect();
-			});
-		}, ms);
-	}
-
-	#startHeartbeat(ws: WebSocket): void {
-		this.#clearHeartbeat();
-		ws.on("pong", () => {
-			if (this.#ws !== ws) return;
-			this.#lastPongAt = Date.now();
-			if (this.#pongTimeout !== undefined) clearTimeout(this.#pongTimeout);
-			this.#pongTimeout = undefined;
-		});
-		this.#heartbeat = setInterval(() => {
-			if (this.#ws !== ws || ws.readyState !== WebSocket.OPEN) {
-				this.#clearHeartbeat();
-				return;
-			}
-			try {
-				ws.ping();
-				if (this.#pongTimeout !== undefined) clearTimeout(this.#pongTimeout);
-				this.#pongTimeout = setTimeout(() => {
-					this.#pongTimeout = undefined;
-					if (this.#ws !== ws) return;
-					this.#log("toilet-pi: heartbeat timed out; reconnecting");
-					ws.terminate();
-				}, PONG_MS);
-			} catch (error) {
-				this.#log(`toilet-pi: ping failed; terminating socket: ${error instanceof Error ? error.message : String(error)}`);
-				ws.terminate();
-			}
-		}, PING_MS);
-	}
-
-	#clearHeartbeat(): void {
-		if (this.#heartbeat !== undefined) clearInterval(this.#heartbeat);
-		if (this.#pongTimeout !== undefined) clearTimeout(this.#pongTimeout);
-		this.#heartbeat = undefined;
-		this.#pongTimeout = undefined;
+		await this.#connection.connect();
 	}
 
 	#send(payload: unknown): void {
-		const ws = this.#ws;
-		if (ws === undefined || ws.readyState !== WebSocket.OPEN) return;
-		try {
-			ws.send(JSON.stringify(payload));
-		} catch (error) {
-			this.#log(`toilet-pi: send failed; terminating socket: ${error instanceof Error ? error.message : String(error)}`);
-			ws.terminate();
-		}
+		this.#connection.send(payload);
 	}
 
 	#emit(event: Record<string, unknown>): void {
@@ -487,7 +396,7 @@ export class Runner {
 	async #sendHello(ws: WebSocket): Promise<void> {
 		if (this.#identity === undefined) return;
 		const history = await this.#history(HELLO_ENTRIES);
-		if (this.#ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+		if (this.#connection.getSocket() !== ws || ws.readyState !== WebSocket.OPEN) return;
 		const model = this.#config.provider && this.#config.modelId ? this.#agent.modelRuntime.getModel(this.#config.provider, this.#config.modelId) : undefined;
 		this.#send({
 			type: "hello",
@@ -578,12 +487,7 @@ export class Runner {
 			await this.#dispatch(typeof message.inputId === "string" ? message.inputId : randomUUID(), String(message.text ?? ""), "steer");
 			return;
 		}
-		if (type === "abort" || type === "abort_and_release") {
-			await this.#abort();
-			return;
-		}
-		if (type === "terminate_session") {
-			this.#log("toilet-pi: terminate requested; the agent aborts its run and stays up");
+		if (type === "abort_and_release") {
 			await this.#abort();
 		}
 	}

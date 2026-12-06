@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { watchFile, unwatchFile } from "node:fs";
 import { stat } from "node:fs/promises";
-import { createRunnerSocketFactory } from "../../runner-socket.js";
+import { createRunnerConnection, createRunnerSocketFactory } from "../../runner-socket.js";
 import {
   buildConnectUrl,
   getToiletPiConfigPath,
@@ -27,10 +27,6 @@ import {
 
 const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const TERMINAL_INPUT_STATES = new Set(["settled", "failed", "aborted", "unknown"]);
-const RECONNECT_MAX_MS = 30_000;
-const UPTIME_RESET_MS = 30_000;
-const PING_INTERVAL_MS = 25_000;
-const PONG_TIMEOUT_MS = 10_000;
 // Background Desktop windows can throttle timers to once a minute.
 const WINDOW_LEASE_MS = 120_000;
 const STREAM_THROTTLE_MS = 120;
@@ -338,17 +334,38 @@ class SessionBridge {
     this.session = session;
     this.sessionID = session.id;
     this.launchRequestId = launchRequestId;
-    this.socket = null;
     this.helloSent = false;
-    this.connectedAt = 0;
     this.configuring = false;
-    this.reconnectTimer = null;
-    this.heartbeatTimer = null;
-    this.pongTimer = null;
     this.streamFlushTimer = null;
     this.lastStreamEmitAt = 0;
-    this.reconnectAttempt = 0;
     this.stopped = false;
+    this.connection = createRunnerConnection({
+      createSocket: (url) => this.adapter.createSocket(url),
+      log: (text) => this.adapter.log(text),
+      unrefTimers: true,
+      canConnect: () => !this.stopped,
+      getUrl: () => this.adapter.connectUrl(),
+      onBeforeConnect: () => {
+        this.helloSent = false;
+      },
+      onOpen: (socket) => this.sendHello(socket),
+      onMessage: (message) => this.handleServerMessage(message),
+      onClose: ({ code, reason }) => {
+        this.helloSent = false;
+        if (this.stopped || reason === "replaced") return false;
+        if (code === 1008) {
+          this.adapter.removeBridge(this.sessionID);
+          return false;
+        }
+      },
+      onError: (error, phase) => {
+        const prefix = phase === "open" ? "snapshot" : phase === "message" ? "server message" : "socket";
+        this.adapter.log(`${prefix} ${phase === "socket" ? "error" : "failed"} for ${this.sessionID}: ${errorText(error)}`);
+      },
+      onSendError: (error) => {
+        this.adapter.log(`send failed for ${this.sessionID}: ${errorText(error)}`);
+      },
+    });
     this.busy = isSessionBusy(session);
     this.streamText = "";
     this.streamThinking = "";
@@ -372,8 +389,12 @@ class SessionBridge {
     this.session = session;
   }
 
+  get socket() {
+    return this.connection.getSocket();
+  }
+
   isOpen() {
-    return this.socket?.readyState === 1;
+    return this.connection.isOpen();
   }
 
   start() {
@@ -401,22 +422,8 @@ class SessionBridge {
   stop() {
     this.stopped = true;
     this.helloSent = false;
-    this.connectedAt = 0;
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = null;
     this.clearStreamTimer();
-    this.clearHeartbeat();
-    const socket = this.socket;
-    this.socket = null;
-    if (socket) {
-      socket.removeAllListeners?.("message");
-      socket.on?.("error", () => {});
-      try {
-        socket.close(1000, "plugin unloaded");
-      } catch {
-        // Ignore.
-      }
-    }
+    this.connection.disconnect("plugin unloaded");
   }
 
   reconnect() {
@@ -427,19 +434,7 @@ class SessionBridge {
   }
 
   send(payload) {
-    if (!this.isOpen()) return false;
-    try {
-      this.socket.send(JSON.stringify(payload));
-      return true;
-    } catch (error) {
-      this.adapter.log(`send failed for ${this.sessionID}: ${errorText(error)}`);
-      try {
-        this.socket.terminate();
-      } catch {
-        // Ignore.
-      }
-      return false;
-    }
+    return this.connection.send(payload);
   }
 
   emit(event) {
@@ -448,97 +443,7 @@ class SessionBridge {
   }
 
   async connect() {
-    const url = this.adapter.connectUrl();
-    if (this.stopped || !url || this.socket) return;
-    this.helloSent = false;
-    const socket = this.adapter.createSocket(url);
-    this.socket = socket;
-    socket.on("open", async () => {
-      if (this.socket !== socket || this.stopped) return;
-      this.connectedAt = Date.now();
-      this.startHeartbeat(socket);
-      try {
-        await this.sendHello(socket);
-      } catch (error) {
-        this.adapter.log(`snapshot failed for ${this.sessionID}: ${errorText(error)}`);
-        socket.terminate();
-      }
-    });
-    socket.on("message", async (data) => {
-      if (this.socket !== socket || this.stopped) return;
-      let message;
-      try {
-        message = JSON.parse(data.toString());
-      } catch {
-        return;
-      }
-      try {
-        await this.handleServerMessage(message);
-      } catch (error) {
-        this.adapter.log(`server message failed for ${this.sessionID}: ${errorText(error)}`);
-      }
-    });
-    socket.on("close", (code, reason) => {
-      if (this.socket !== socket) return;
-      this.socket = null;
-      this.helloSent = false;
-      if (this.connectedAt && Date.now() - this.connectedAt >= UPTIME_RESET_MS) {
-        this.reconnectAttempt = 0;
-      }
-      this.connectedAt = 0;
-      this.clearHeartbeat();
-      if (this.stopped || reason.toString() === "replaced") return;
-      if (code === 1008) {
-        this.adapter.removeBridge(this.sessionID);
-        return;
-      }
-      this.scheduleReconnect();
-    });
-    socket.on("error", (error) => {
-      if (this.socket === socket) {
-        this.adapter.log(`socket error for ${this.sessionID}: ${errorText(error)}`);
-      }
-    });
-  }
-
-  scheduleReconnect() {
-    if (this.stopped || this.reconnectTimer) return;
-    const base = Math.min(RECONNECT_MAX_MS, 1000 * 2 ** Math.min(this.reconnectAttempt, 5));
-    const delay = Math.round(base * (0.8 + Math.random() * 0.4));
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      this.reconnectAttempt++;
-      void this.connect();
-    }, delay);
-    this.reconnectTimer.unref?.();
-  }
-
-  startHeartbeat(socket) {
-    this.clearHeartbeat();
-    socket.on("pong", () => {
-      if (this.socket !== socket) return;
-      if (this.pongTimer) clearTimeout(this.pongTimer);
-      this.pongTimer = null;
-    });
-    this.heartbeatTimer = setInterval(() => {
-      if (this.socket !== socket || socket.readyState !== 1) return;
-      try {
-        socket.ping();
-        if (this.pongTimer) clearTimeout(this.pongTimer);
-        this.pongTimer = setTimeout(() => socket.terminate(), PONG_TIMEOUT_MS);
-        this.pongTimer.unref?.();
-      } catch {
-        socket.terminate();
-      }
-    }, PING_INTERVAL_MS);
-    this.heartbeatTimer.unref?.();
-  }
-
-  clearHeartbeat() {
-    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
-    if (this.pongTimer) clearTimeout(this.pongTimer);
-    this.heartbeatTimer = null;
-    this.pongTimer = null;
+    await this.connection.connect();
   }
 
   async refreshSession() {
@@ -625,26 +530,12 @@ class SessionBridge {
       await this.dispatchInput(message.text, message.inputId || null, "steer");
       return;
     }
-    if (message.type === "abort" || message.type === "abort_and_release") {
+    if (message.type === "abort_and_release") {
       await this.rejectPermissions();
       try {
         await this.context.session.interrupt({ sessionID: this.sessionID, resume: false });
       } catch (error) {
         this.adapter.log(`interrupt failed for ${this.sessionID}: ${errorText(error)}`);
-      }
-      return;
-    }
-    if (message.type === "terminate_session") {
-      await this.rejectPermissions();
-      try {
-        await this.context.session.interrupt({ sessionID: this.sessionID, resume: false });
-      } catch (error) {
-        this.adapter.log(`interrupt failed for ${this.sessionID}: ${errorText(error)}`);
-      }
-      try {
-        await this.context.session.update({ sessionID: this.sessionID, archived: true });
-      } catch (error) {
-        this.adapter.log(`archive failed for ${this.sessionID}: ${errorText(error)}`);
       }
       return;
     }

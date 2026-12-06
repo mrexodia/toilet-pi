@@ -22,6 +22,7 @@ const LAUNCH_REQUEST_TIMEOUT_MS = 65_000;
 const MAX_THINKING_STATE_ENTRIES = 500;
 const MAX_EXPANDED_TOOL_KEYS = 500;
 const pendingLaunchRequests = new Map();
+const pendingControlActions = new Map();
 const thinkingOpenStateByKey = new Map();
 const collapsedThinkingSessions = new Set();
 const expandedToolKeys = new Set();
@@ -488,36 +489,23 @@ function handleMessage(message) {
 			break;
 
 		case "control_response": {
-			const pending = deletePendingLaunchRequest(message.requestId);
-			if (!pending) return;
-			if (!message.success || !message.data?.sessionGuid) {
-				showNotice(message.error?.message || "Launch outcome is unknown; inspect sessions before retrying", "error");
+			const pendingLaunch = deletePendingLaunchRequest(message.requestId);
+			if (pendingLaunch) {
+				if (!message.success || !message.data?.sessionGuid) {
+					showNotice(message.error?.message || "Launch outcome is unknown; inspect sessions before retrying", "error");
+					break;
+				}
+				showNotice(`Background session started on ${pendingLaunch.hostname || "target computer"}`, "info");
+				attachSession(message.data.sessionGuid, { ...pendingLaunch, closeSidebar: true });
 				break;
 			}
-			showNotice(`Background session started on ${pending.hostname || "target computer"}`, "info");
-			attachSession(message.data.sessionGuid, { ...pending, closeSidebar: true });
-			break;
-		}
-
-		case "background_session_started": {
-			const pending = deletePendingLaunchRequest(message.requestId);
-			if (!pending) return;
-			showNotice(`Background session started on ${pending.hostname || message.hostname || message.hostId || "unknown computer"}`, "info");
-			attachSession(message.sessionGuid, {
-				hostId: message.hostId,
-				hostname: message.hostname || pending.hostname || null,
-				cwd: message.cwd || pending.cwd,
-				closeSidebar: true,
-			});
-			break;
-		}
-
-		case "launch_status": {
-			const pending = pendingLaunchRequests.get(message.requestId);
-			if (!pending) return;
-			if (message.status === "error" || message.status === "exited") {
-				deletePendingLaunchRequest(message.requestId);
-				showNotice(message.error || "Failed to start background session", "error");
+			const pendingAction = pendingControlActions.get(message.requestId);
+			if (!pendingAction) return;
+			pendingControlActions.delete(message.requestId);
+			if (!message.success) {
+				showNotice(message.error?.message || `Could not ${pendingAction.operation} session`, "error");
+			} else if (pendingAction.operation === "terminate") {
+				showNotice(`Closing ${pendingAction.label}…`, "info");
 			}
 			break;
 		}
@@ -2450,6 +2438,18 @@ function clearPendingLaunchRequests() {
 		if (pending?.timer) clearTimeout(pending.timer);
 	}
 	pendingLaunchRequests.clear();
+	pendingControlActions.clear();
+}
+
+function sendControlAction(operation, label = "") {
+	if (!currentSessionGuid) return false;
+	const requestId = createId();
+	pendingControlActions.set(requestId, { operation, label });
+	if (!send({ type: "control_request", requestId, operation, sessionGuid: currentSessionGuid })) {
+		pendingControlActions.delete(requestId);
+		return false;
+	}
+	return true;
 }
 
 function createNewBackgroundSession(context) {
@@ -2583,7 +2583,7 @@ confirmModalScrimEl.onclick = (event) => {
 confirmSubmitBtnEl.onclick = () => {
 	closeConfirmModal();
 	if (!currentSessionGuid) return;
-	send({ type: "terminate_session", sessionGuid: currentSessionGuid });
+	sendControlAction("terminate", sessionTitleEl.textContent || "session");
 };
 if (toggleLiveTurnDetailsBtnEl) {
 	toggleLiveTurnDetailsBtnEl.onclick = () => {
@@ -2630,7 +2630,7 @@ abortBtnEl.onclick = () => {
 	if (!currentSessionGuid) return;
 	closeHeaderMenu();
 	currentSession.abortRequested = true;
-	send({ type: "abort", sessionGuid: currentSessionGuid });
+	sendControlAction("abort");
 };
 
 messageInputEl.onkeydown = (event) => {

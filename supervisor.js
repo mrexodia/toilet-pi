@@ -4,7 +4,6 @@ import { realpath, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
 import path from "node:path";
-import { WebSocket } from "ws";
 import {
   buildConnectUrl,
   parseToiletPiInput,
@@ -20,7 +19,7 @@ import {
   selectSupervisorTarget,
 } from "./supervisor-runtime.js";
 import { spawnRuntimeCommand } from "./runtime-process.js";
-import { createRunnerSocketFactory } from "./runner-socket.js";
+import { createRunnerConnection } from "./runner-socket.js";
 
 function parseBoundedIntEnv(value, fallback, min = 1) {
   const parsed = Number.parseInt(value || "", 10);
@@ -50,19 +49,9 @@ const CHILD_SHUTDOWN_FORCE_MS = parseBoundedIntEnv(
   CHILD_SHUTDOWN_GRACE_MS,
 );
 const USE_PROCESS_GROUPS = process.platform !== "win32";
-const WS_PING_INTERVAL_MS = 25_000;
-const WS_PONG_TIMEOUT_MS = 10_000;
-const MAX_RECONNECT_DELAY_MS = 30_000;
 
 const children = new Map();
 const catalogSessionsByGuid = new Map();
-let ws = null;
-let reconnectTimer = null;
-let heartbeatTimer = null;
-let pongTimeout = null;
-let reconnectAttempt = 0;
-let connectedAt = 0;
-let connectGeneration = 0;
 let pendingCatalogScan = null;
 let shuttingDown = false;
 let catalogTimer = null;
@@ -76,12 +65,53 @@ function log(message) {
   console.log(`[supervisor ${HOST_ID}] ${redactUrlTokens(message)}`);
 }
 
-const createSocket = createRunnerSocketFactory({
-  log: (text) => log(`WebSocket ${text}`),
+const connection = createRunnerConnection({
+  log,
+  canConnect: () => !shuttingDown,
+  getUrl: async () => {
+    const config = await loadConnectionConfig();
+    if (!config) {
+      currentConnectUrl = null;
+      return null;
+    }
+    currentConnectUrl = buildConnectUrl(config);
+    return currentConnectUrl;
+  },
+  onMissingUrl: () => 5000,
+  onBeforeConnect: ({ url }) => log(`connecting to ${url}`),
+  onOpen: async () => {
+    log("connected");
+    send({
+      type: "hello",
+      role: "host-supervisor",
+      capabilities: ["history_v1"],
+      hostId: HOST_ID,
+      hostname: os.hostname(),
+      platform: `${os.platform()} ${os.release()}`,
+      pid: process.pid,
+    });
+    ensureCatalogTimer();
+    await sendSessionCatalog();
+  },
+  onMessage: (message) => handleServerMessage(message),
+  onClose: ({ code, reason }) => {
+    log(`disconnected (code=${code}, reason=${reason || "none"})`);
+    if (shuttingDown) return false;
+    if (code === 1008 || reason === "replaced" || reason === "released") {
+      log(`automatic reconnect stopped (code=${code}, reason=${reason || "none"})`);
+      return false;
+    }
+  },
+  onError: (error, phase) => {
+    log(`${phase === "socket" ? "socket error" : `${phase} failed`}: ${error instanceof Error ? error.message : String(error)}`);
+  },
+  onSendError: (error) => {
+    log(`socket send failed: ${error instanceof Error ? error.message : String(error)}`);
+  },
 });
 
-function isOpen(socket) {
-  return socket?.readyState === WebSocket.OPEN;
+function send(message) {
+  return connection.send(message);
 }
 
 function isPathInsideDir(rootDir, candidatePath) {
@@ -151,24 +181,6 @@ async function resolveAllowedSessionFile(sessionGuid) {
   return { ...verified, catalogSession };
 }
 
-function send(message) {
-  if (!isOpen(ws)) return false;
-  try {
-    ws.send(JSON.stringify(message));
-    return true;
-  } catch (error) {
-    log(
-      `socket send failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    try {
-      ws.close();
-    } catch {
-      // Ignore.
-    }
-    return false;
-  }
-}
-
 async function scanSessionCatalog() {
   if (!pendingCatalogScan) {
     pendingCatalogScan = (async () => {
@@ -214,69 +226,6 @@ function clearCatalogTimer() {
   catalogTimer = null;
 }
 
-function clearSocketHeartbeat() {
-  if (heartbeatTimer) {
-    clearInterval(heartbeatTimer);
-    heartbeatTimer = null;
-  }
-  if (pongTimeout) {
-    clearTimeout(pongTimeout);
-    pongTimeout = null;
-  }
-}
-
-function startSocketHeartbeat(socket) {
-  clearSocketHeartbeat();
-  socket.on("pong", () => {
-    if (ws !== socket) return;
-    if (pongTimeout) {
-      clearTimeout(pongTimeout);
-      pongTimeout = null;
-    }
-  });
-  heartbeatTimer = setInterval(() => {
-    if (ws !== socket || socket.readyState !== WebSocket.OPEN) {
-      clearSocketHeartbeat();
-      return;
-    }
-    try {
-      socket.ping();
-      if (pongTimeout) clearTimeout(pongTimeout);
-      pongTimeout = setTimeout(() => {
-        pongTimeout = null;
-        if (ws !== socket) return;
-        log("WebSocket heartbeat timed out; reconnecting");
-        socket.terminate();
-      }, WS_PONG_TIMEOUT_MS);
-    } catch (error) {
-      log(`WebSocket ping failed; terminating socket: ${error instanceof Error ? error.message : String(error)}`);
-      socket.terminate();
-    }
-  }, WS_PING_INTERVAL_MS);
-}
-
-function scheduleReconnect(explicitDelayMs = null) {
-  if (shuttingDown || reconnectTimer) return;
-  let delayMs;
-  if (typeof explicitDelayMs === "number" && Number.isFinite(explicitDelayMs) && explicitDelayMs > 0) {
-    delayMs = explicitDelayMs;
-  } else {
-    const baseDelay = Math.min(
-      MAX_RECONNECT_DELAY_MS,
-      1000 * 2 ** Math.min(reconnectAttempt, 5),
-    );
-    delayMs = Math.round(baseDelay * (0.8 + Math.random() * 0.4));
-  }
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    reconnectAttempt += 1;
-    connect().catch((error) => {
-      log(`reconnect failed: ${error instanceof Error ? error.message : String(error)}`);
-      scheduleReconnect();
-    });
-  }, delayMs);
-}
-
 async function loadConnectionConfig() {
   if (process.env.TOILET_PI_SERVER_URL) {
     try {
@@ -293,151 +242,61 @@ async function loadConnectionConfig() {
   return null;
 }
 
-async function connect() {
-  if (shuttingDown) return;
-  if (
-    ws &&
-    (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)
-  )
-    return;
-
-  const myGeneration = ++connectGeneration;
-  const config = await loadConnectionConfig();
-  if (shuttingDown || myGeneration !== connectGeneration) return;
-  if (
-    ws &&
-    (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)
-  )
-    return;
-
-  if (!config) {
-    currentConnectUrl = null;
-    scheduleReconnect(5000);
+async function handleServerMessage(message) {
+  if (message.type === "control_command" && message.operation === "history") {
+    const response = { type: "control_response", requestId: message.requestId };
+    if (historyReads >= 4) {
+      send({ ...response, success: false, error: { code: "overloaded", message: "Too many history reads" } });
+      return;
+    }
+    historyReads++;
+    try {
+      const resolved = await resolveAllowedSessionFile(message.sessionGuid);
+      if (!resolved) throw new Error("Unknown session");
+      const history = await readSessionHistory(resolved.sessionFile, {
+        sessionGuid: message.sessionGuid,
+        since: message.since,
+        last: message.last ?? 100,
+      });
+      send({ ...response, success: true, data: { history } });
+    } catch (error) {
+      const code = ["cursor_not_found", "too_large"].includes(error?.code) ? error.code : "history_failed";
+      send({
+        ...response,
+        success: false,
+        error: {
+          code,
+          message:
+            code === "cursor_not_found"
+              ? "Cursor absent from this branch; refresh history"
+              : "Could not read session history",
+        },
+      });
+    } finally {
+      historyReads--;
+    }
     return;
   }
 
-  currentConnectUrl = buildConnectUrl(config);
-  log(`connecting to ${config.serverUrl}`);
-  const socket = createSocket(currentConnectUrl);
-  ws = socket;
-  connectedAt = 0;
-
-  socket.on("open", async () => {
-    if (ws !== socket || shuttingDown) return;
+  if (message.type === "start_background_session") {
     try {
-      connectedAt = Date.now();
-      startSocketHeartbeat(socket);
-      log("connected");
-      send({
-        type: "hello",
-        role: "host-supervisor",
-        capabilities: ["history_v1"],
-        hostId: HOST_ID,
-        hostname: os.hostname(),
-        platform: `${os.platform()} ${os.release()}`,
-        pid: process.pid,
-      });
-      ensureCatalogTimer();
-      await sendSessionCatalog();
-    } catch (error) {
-      log(`open handler failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  });
-
-  socket.on("message", async (data) => {
-    if (ws !== socket) return;
-    let message;
-    try {
-      message = JSON.parse(data.toString());
+      await startBackgroundRunner(message);
     } catch {
-      return;
+      send({
+        type: "runner_status",
+        hostId: HOST_ID,
+        requestId: message.requestId || null,
+        sessionGuid: message.sessionGuid || null,
+        status: "error",
+        error: "Could not start background runner",
+      });
     }
+    return;
+  }
 
-    try {
-      if (message.type === "control_command" && message.operation === "history") {
-        const response = { type: "control_response", requestId: message.requestId };
-        if (historyReads >= 4) {
-          send({ ...response, success: false, error: { code: "overloaded", message: "Too many history reads" } });
-          return;
-        }
-        historyReads++;
-        try {
-          const resolved = await resolveAllowedSessionFile(message.sessionGuid);
-          if (!resolved) throw new Error("Unknown session");
-          const history = await readSessionHistory(resolved.sessionFile, {
-            sessionGuid: message.sessionGuid,
-            since: message.since,
-            last: message.last ?? 100,
-          });
-          send({ ...response, success: true, data: { history } });
-        } catch (error) {
-          const code = ["cursor_not_found", "too_large"].includes(error?.code) ? error.code : "history_failed";
-          send({
-            ...response,
-            success: false,
-            error: {
-              code,
-              message:
-                code === "cursor_not_found"
-                  ? "Cursor absent from this branch; refresh history"
-                  : "Could not read session history",
-            },
-          });
-        } finally {
-          historyReads--;
-        }
-        return;
-      }
-
-      if (message.type === "list_sessions") {
-        await sendSessionCatalog();
-        return;
-      }
-
-      if (message.type === "start_background_session") {
-        try {
-          await startBackgroundRunner(message);
-        } catch {
-          send({
-            type: "runner_status",
-            hostId: HOST_ID,
-            requestId: message.requestId || null,
-            sessionGuid: message.sessionGuid || null,
-            status: "error",
-            error: "Could not start background runner",
-          });
-        }
-        return;
-      }
-
-      if (message.type === "read_session_snapshot") {
-        await sendSessionSnapshot(message);
-      }
-    } catch (error) {
-      log(`message handler failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  });
-
-  socket.on("close", (code, reason) => {
-    if (ws !== socket) return;
-    ws = null;
-    clearSocketHeartbeat();
-    const lifetimeMs = connectedAt ? Date.now() - connectedAt : 0;
-    connectedAt = 0;
-    if (lifetimeMs >= 30_000) reconnectAttempt = 0;
-    const closeReason = reason ? reason.toString() : "";
-    log(`disconnected (code=${code}, reason=${closeReason || "none"})`);
-    if (shuttingDown) return;
-    if (code === 1008 || closeReason === "replaced" || closeReason === "released") {
-      log(`automatic reconnect stopped (code=${code}, reason=${closeReason || "none"})`);
-      return;
-    }
-    scheduleReconnect();
-  });
-
-  socket.on("error", (error) => {
-    if (ws === socket) log(`socket error: ${error.message}`);
-  });
+  if (message.type === "read_session_snapshot") {
+    await sendSessionSnapshot(message);
+  }
 }
 
 async function sendSessionSnapshot(message) {
@@ -783,24 +642,9 @@ function maybeFinishShutdown() {
 function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
-  connectGeneration += 1;
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-  clearSocketHeartbeat();
   clearCatalogTimer();
   log(`${signal} received, shutting down`);
-  if (ws) {
-    const socket = ws;
-    ws = null;
-    try {
-      socket.on("error", () => {});
-      socket.close();
-    } catch {
-      // Ignore.
-    }
-  }
+  connection.disconnect("shutdown");
 
   const activeChildren = signalChildren("SIGTERM");
   if (activeChildren === 0 && children.size === 0) {
@@ -838,8 +682,8 @@ const isMainModule = (() => {
 if (isMainModule) {
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
-  connect().catch((error) => {
+  connection.connect().catch((error) => {
     log(`initial connect failed: ${error instanceof Error ? error.message : String(error)}`);
-    scheduleReconnect();
+    connection.scheduleReconnect();
   });
 }

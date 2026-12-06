@@ -90,3 +90,246 @@ export function createRunnerSocketFactory(options) {
 		return ws;
 	};
 }
+
+/**
+ * Shared runner WebSocket lifecycle: generation-guarded async connect,
+ * 25s/10s ping-pong heartbeat, jittered exponential reconnect backoff, and safe JSON send.
+ */
+export function createRunnerConnection(options) {
+	const pingMs = options.pingMs ?? 25_000;
+	const pongMs = options.pongMs ?? 10_000;
+	const maxReconnectMs = options.maxReconnectMs ?? 30_000;
+	const uptimeResetMs = options.uptimeResetMs ?? 30_000;
+	const unrefTimers = options.unrefTimers === true;
+	const log = options.log ?? (() => {});
+	const makeSocket = options.createSocket ?? createRunnerSocketFactory({ log: (text) => log(`WebSocket ${text}`) });
+
+	/** @type {WebSocket | null} */
+	let ws = null;
+	/** @type {ReturnType<typeof setTimeout> | null} */
+	let reconnectTimer = null;
+	/** @type {ReturnType<typeof setInterval> | null} */
+	let heartbeatTimer = null;
+	/** @type {ReturnType<typeof setTimeout> | null} */
+	let pongTimeout = null;
+	let generation = 0;
+	let reconnectAttempt = 0;
+	let connectedAt = 0;
+	let lastPongAt = 0;
+
+	const maybeUnref = (timer) => {
+		if (unrefTimers) timer?.unref?.();
+		return timer;
+	};
+
+	function clearHeartbeat() {
+		if (heartbeatTimer) {
+			clearInterval(heartbeatTimer);
+			heartbeatTimer = null;
+		}
+		if (pongTimeout) {
+			clearTimeout(pongTimeout);
+			pongTimeout = null;
+		}
+	}
+
+	function clearReconnectTimer() {
+		if (reconnectTimer) {
+			clearTimeout(reconnectTimer);
+			reconnectTimer = null;
+		}
+	}
+
+	function startHeartbeat(socket) {
+		clearHeartbeat();
+		socket.on("pong", () => {
+			if (ws !== socket) return;
+			lastPongAt = Date.now();
+			if (pongTimeout) {
+				clearTimeout(pongTimeout);
+				pongTimeout = null;
+			}
+		});
+		heartbeatTimer = maybeUnref(setInterval(() => {
+			if (ws !== socket || socket.readyState !== WebSocket.OPEN) {
+				clearHeartbeat();
+				return;
+			}
+			try {
+				socket.ping();
+				if (pongTimeout) clearTimeout(pongTimeout);
+				pongTimeout = maybeUnref(setTimeout(() => {
+					pongTimeout = null;
+					if (ws !== socket) return;
+					log("WebSocket heartbeat timed out; reconnecting");
+					socket.terminate();
+				}, pongMs));
+			} catch (error) {
+				log(`WebSocket ping failed; terminating socket: ${error instanceof Error ? error.message : String(error)}`);
+				socket.terminate();
+			}
+		}, pingMs));
+	}
+
+	function scheduleReconnect(explicitDelayMs = null) {
+		if (reconnectTimer || (options.canConnect && !options.canConnect())) return;
+		const base =
+			typeof explicitDelayMs === "number" && Number.isFinite(explicitDelayMs) && explicitDelayMs > 0
+				? explicitDelayMs
+				: Math.min(maxReconnectMs, 1000 * 2 ** Math.min(reconnectAttempt, 5));
+		const delayMs = Math.round(base * (0.8 + Math.random() * 0.4));
+		options.onReconnectScheduled?.(delayMs);
+		reconnectTimer = maybeUnref(setTimeout(() => {
+			reconnectTimer = null;
+			reconnectAttempt += 1;
+			void connect().catch((error) => {
+				options.onError?.(error, "reconnect");
+				scheduleReconnect();
+			});
+		}, delayMs));
+	}
+
+	function disconnect(reason = "reset") {
+		generation += 1;
+		clearReconnectTimer();
+		clearHeartbeat();
+		const socket = ws;
+		ws = null;
+		connectedAt = 0;
+		lastPongAt = 0;
+		if (!socket) return;
+		try {
+			// Keep transport cleanup listeners (including the connection deadline) alive.
+			socket.removeAllListeners("message");
+			// Closing during the opening handshake emits an asynchronous error in ws.
+			socket.on("error", () => {});
+			socket.close(1000, reason);
+		} catch {
+			// Ignore.
+		}
+	}
+
+	async function connect(force = false, forceReason = "reset") {
+		if (options.canConnect && !options.canConnect()) return;
+		if (force) disconnect(forceReason);
+		if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+
+		const myGen = ++generation;
+		const url = await options.getUrl();
+		if (myGen !== generation || (options.canConnect && !options.canConnect())) return;
+		if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+
+		if (!url) {
+			const next = await options.onMissingUrl?.();
+			if (myGen !== generation || (options.canConnect && !options.canConnect())) return;
+			if (typeof next === "number" && next > 0) scheduleReconnect(next);
+			else if (next === true) scheduleReconnect();
+			return;
+		}
+
+		clearReconnectTimer();
+		connectedAt = 0;
+		lastPongAt = 0;
+		options.onBeforeConnect?.({ attempt: reconnectAttempt, url });
+
+		let socket;
+		try {
+			socket = makeSocket(url);
+		} catch (error) {
+			options.onError?.(error, "create");
+			scheduleReconnect();
+			return;
+		}
+		ws = socket;
+
+		socket.on("open", () => {
+			if (ws !== socket || (options.canConnect && !options.canConnect())) return;
+			connectedAt = Date.now();
+			startHeartbeat(socket);
+			void Promise.resolve(options.onOpen?.(socket)).catch((error) => {
+				options.onError?.(error, "open");
+				try {
+					socket.terminate();
+				} catch {
+					// Ignore.
+				}
+			});
+		});
+
+		socket.on("message", (data) => {
+			if (ws !== socket || (options.canConnect && !options.canConnect())) return;
+			let message;
+			try {
+				message = JSON.parse(String(data));
+			} catch {
+				return;
+			}
+			void Promise.resolve(options.onMessage?.(message, socket)).catch((error) => {
+				options.onError?.(error, "message");
+			});
+		});
+
+		socket.on("close", (code, reasonBuffer) => {
+			if (ws !== socket) return;
+			ws = null;
+			clearHeartbeat();
+			const lifetimeMs = connectedAt ? Date.now() - connectedAt : 0;
+			const lastPongAgeMs = lastPongAt ? Date.now() - lastPongAt : null;
+			connectedAt = 0;
+			lastPongAt = 0;
+			if (lifetimeMs >= uptimeResetMs) reconnectAttempt = 0;
+			const reason = reasonBuffer ? reasonBuffer.toString() : "";
+			const handleDecision = (decision) => {
+				if (ws !== null || (options.canConnect && !options.canConnect())) return;
+				if (decision === false) return;
+				if (typeof decision === "number" && decision > 0) scheduleReconnect(decision);
+				else scheduleReconnect();
+			};
+			try {
+				const decision = options.onClose?.({ code, reason, lifetimeMs, lastPongAgeMs });
+				if (decision && typeof decision.then === "function") {
+					decision.then(handleDecision, (error) => options.onError?.(error, "close"));
+				} else {
+					handleDecision(decision);
+				}
+			} catch (error) {
+				options.onError?.(error, "close");
+			}
+		});
+
+		socket.on("error", (error) => {
+			if (ws === socket) options.onError?.(error, "socket");
+		});
+	}
+
+	function isOpen() {
+		return ws?.readyState === WebSocket.OPEN;
+	}
+
+	function send(payload) {
+		if (!isOpen()) return false;
+		try {
+			ws.send(JSON.stringify(payload));
+			return true;
+		} catch (error) {
+			options.onSendError?.(error);
+			try {
+				ws.terminate();
+			} catch {
+				// Ignore.
+			}
+			return false;
+		}
+	}
+
+	return {
+		connect,
+		disconnect,
+		scheduleReconnect,
+		send,
+		isOpen,
+		getSocket: () => ws,
+		getAttempt: () => reconnectAttempt,
+		resetAttempt: () => { reconnectAttempt = 0; },
+	};
+}

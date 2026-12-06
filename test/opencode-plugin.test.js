@@ -662,14 +662,7 @@ test("unhandled rejection safety in socket message handler and terminate archivi
   fixture.context.session.interrupt = async () => { throw new Error("interrupt failed"); };
   const { bridge, socket } = await connectedFixture(t, fixture, { log: msg => logged.push(msg) });
 
-  // terminate_session should still archive even when interrupt() rejects.
-  socket.emit("message", Buffer.from(JSON.stringify({ type: "terminate_session" })));
-  await tick();
-  await tick();
-  assert.deepEqual(fixture.updates, [{ sessionID: "ses_test", archived: true }]);
-
   // control terminate should reply and archive even when interrupt() rejects.
-  fixture.updates.length = 0;
   socket.emit("message", Buffer.from(JSON.stringify({
     type: "control_command",
     requestId: "term-1",

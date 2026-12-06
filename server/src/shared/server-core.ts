@@ -164,7 +164,7 @@ export function createServerCore(
         payload = { ...payload, hosts: payload.hosts.filter(h => !auth.hostIds || auth.hostIds.includes(h.hostId)).map(h => ({ ...h,
           sessions: h.sessions.filter(s => permits(auth, 'read', h.hostId, s.sessionGuid)),
         })).filter(h => !auth.sessionIds || h.sessions.length > 0) }
-      } else if (payload.type === 'notice' || payload.type === 'launch_status' || payload.type === 'background_session_started') return true
+      } else if (payload.type === 'notice') return true
       else if (!((payload.type === 'session_response' || payload.type === 'control_response') && !payload.success)) {
         const sessionGuid = 'sessionGuid' in payload ? payload.sessionGuid : payload.type === 'session_snapshot' ? payload.session.sessionGuid :
           payload.type === 'control_response' ? payload.data?.sessionGuid || payload.data?.input?.sessionGuid : null
@@ -551,112 +551,6 @@ export function createServerCore(
       })
       return
     }
-
-    if (message.type === 'abort') {
-      const session = getKnownSession(message.sessionGuid)
-      const target = getOwnerConnection(session)
-      if (!target) {
-        send(connId, {
-          type: 'error',
-          message: 'Session is not currently owned by an active runner',
-        })
-        return
-      }
-      send(target, { type: 'abort' })
-      return
-    }
-
-    if (message.type === 'terminate_session') {
-      const session = getKnownSession(message.sessionGuid)
-      const target = getOwnerConnection(session)
-      if (!session || !target) {
-        send(connId, {
-          type: 'error',
-          message: 'Session is not currently owned by an active runner',
-        })
-        return
-      }
-      send(target, { type: 'terminate_session' })
-      send(connId, {
-        type: 'notice',
-        level: 'info',
-        message: `Closing ${formatSessionLabel(session)}…`,
-      })
-      return
-    }
-
-    if (message.type === 'start_background_session') {
-      const existing = getKnownSession(message.sessionGuid)
-      const session = existing || createSessionState(message.sessionGuid)
-      if (message.hostId) session.hostId = message.hostId
-      if (message.sessionFile) session.sessionFile = message.sessionFile
-      if (message.cwd) session.cwd = message.cwd
-      if (!existing) {
-        const host = hosts.get(session.hostId || '')
-        if (!host?.conn || !transport.isOpen(host.conn)) {
-          send(connId, {
-            type: 'error',
-            message: 'Could not start background session',
-          })
-          return
-        }
-        sessions.set(session.sessionGuid, session)
-      }
-      const started = ensureBackgroundSession(session, {
-        requestId: message.requestId || null,
-      })
-      if (!started) {
-        if (!existing) sessions.delete(session.sessionGuid)
-        send(connId, {
-          type: 'error',
-          message: 'Could not start background session',
-        })
-      }
-      return
-    }
-
-    if (message.type === 'create_background_session') {
-      const host = hosts.get(message.hostId)
-      const cwd = typeof message.cwd === 'string' ? message.cwd : null
-      if (!host?.conn || !transport.isOpen(host.conn)) {
-        send(connId, {
-          type: 'error',
-          message: `Host ${message.hostId} is not connected`,
-        })
-        return
-      }
-      if (!cwd) {
-        send(connId, { type: 'error', message: 'Missing cwd for new session' })
-        return
-      }
-
-      send(host.conn, {
-        type: 'start_background_session',
-        hostId: message.hostId,
-        requestId: message.requestId || null,
-        cwd,
-        createNew: true,
-      })
-
-      send(connId, {
-        type: 'notice',
-        level: 'info',
-        message: `Starting new background session in ${cwd}`,
-      })
-      return
-    }
-
-    if (message.type === 'refresh_host_sessions') {
-      const host = hosts.get(message.hostId)
-      if (!host?.conn || !transport.isOpen(host.conn)) {
-        send(connId, {
-          type: 'error',
-          message: `Host ${message.hostId} is not connected`,
-        })
-        return
-      }
-      send(host.conn, { type: 'list_sessions' })
-    }
   }
 
   async function handleHostMessage(connId: string, message: ClientMessage): Promise<void> {
@@ -721,16 +615,6 @@ export function createServerCore(
         if (isFailureOrExit && !getOwnerConnection(session)) {
           clearPendingInputs(session)
         }
-      }
-
-      if (message.requestId) {
-        broadcastWeb({
-          type: 'launch_status',
-          requestId: message.requestId,
-          status: message.status,
-          sessionGuid: message.sessionGuid || null,
-          error: message.error || null,
-        })
       }
 
       broadcastOverview()
@@ -947,17 +831,6 @@ export function createServerCore(
 
     if (replacedConn && replacedConn !== connId) {
       closeConnection(replacedConn, 1000, 'replaced')
-    }
-
-    if (becameOwner && message.launchRequestId) {
-      broadcastWeb({
-        type: 'background_session_started',
-        requestId: message.launchRequestId,
-        sessionGuid: session.sessionGuid,
-        hostId: session.hostId,
-        hostname: session.hostname,
-        cwd: session.cwd,
-      })
     }
 
     deliverPendingInputs(session)

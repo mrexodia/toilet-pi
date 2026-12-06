@@ -68,7 +68,7 @@ flowchart TB
 | **Claude Code plugin** | `.claude-plugin/` | MCP stdio channel server (`start.js`, `mcp.js`, `bridge.js`), hook CLI (`hook.js`), authenticated local IPC (`ipc.js`), and JSONL transcript tailer (`transcript.js`). |
 | **OpenCode plugin** | `opencode/` | Server plugin & per-session bridges (`server/index.ts`, `server/adapter.js`, `server/history.js`), RPC contract (`contract.ts`, `rpc.ts`), and TUI/GUI tab-lease reporters (`tui.ts`, `gui.js`, `gui.cjs`, `tabs.js`). |
 | **Durable tree-memory agent** | `optchat/` | Standalone `pi-durable` SQLite agent (`src/host.ts`, `src/optchat/*`), hub runner (`src/runner.ts`), multi-agent hub orchestrator (`src/orchestrate.ts`), request recorder (`src/requests.ts`), and read-only visualizer (`src/viz/*`). |
-| **Utility scripts** | `scripts/` | Scheduled Pi OAuth refresher (`pi-refresh-auth.py`) and debug WebSocket client (`test-client.js`). |
+| **Utility scripts** | `scripts/` | Scheduled Pi OAuth refresher (`pi-refresh-auth.py`). |
 
 ---
 
@@ -124,7 +124,7 @@ All responses set strict security headers (`Content-Security-Policy`, `Referrer-
 
 ### Node.js vs. Cloudflare Workers + Durable Object
 
-Both runtimes serialize per-connection WebSocket frames through a per-`connId` promise chain (`messageQueues`) so async SHA-256 operations in `ControlRouter` never reorder frames.
+Both runtimes share [`server/src/shared/http.ts`](../server/src/shared/http.ts) for security/CSP headers, all five `/auth/*` endpoints, WebSocket upgrade credential precedence, and per-`connId` promise-chain message serialization (`createMessageQueue`), so async SHA-256 operations in `ControlRouter` never reorder frames.
 
 | Aspect | Node.js ([`src/node/`](../server/src/node/server.ts)) | Cloudflare Workers + DO ([`src/cloudflare/`](../server/src/cloudflare/entry.ts)) |
 | --- | --- | --- |
@@ -137,7 +137,7 @@ Both runtimes serialize per-connection WebSocket frames through a per-`connId` p
 
 - **Build:** [`server/scripts/build-client.js`](../server/scripts/build-client.js) bundles [`src/client/markdown.js`](../server/src/client/markdown.js) (`marked` + strict `DOMPurify` allowlist forcing `target="_blank" rel="noopener noreferrer"` and `^https?://` URIs) into `public/markdown.js` via `esbuild`.
 - **Split DOM rendering ([`app.js`](../server/public/app.js)):** Separates `#messages-history` (re-rendered only when session/history/chunk/toggle keys change, paginated in 200-message chunks, `WeakMap`-cached sanitized HTML) from `#messages-live` (50ms + `requestAnimationFrame` coalesced streaming text, collapsible `<details>` thinking blocks, active tool cards, and queued inputs). Optional collapsed turn mode ([`history-grouping.js`](../server/public/history-grouping.js)) folds intermediate tool results and `toolUse` assistant turns into summary bubbles.
-- **Controls:** Model/thinking picker ([`model-picker.js`](../server/public/model-picker.js)) uses `session_request` with a 20s timeout; **New Session** sends v1 `control_request (new)` with `launcherSessionGuid` when an active session is selected so child runners inherit that parent's runtime.
+- **Controls:** Model/thinking picker ([`model-picker.js`](../server/public/model-picker.js)) uses `session_request` with a 20s timeout; **New Session**, **Abort**, and **Close Session** use correlated v1 `control_request` (`new`, `abort`, `terminate`, with `launcherSessionGuid` on `new` so child runners inherit the selected parent's runtime). Chat prompts use `input` to preserve Pi slash commands, prompt templates, and inactive-session auto-resume.
 - **PWA offline shell ([`sw.js`](../server/public/sw.js), [`manifest.webmanifest`](../server/public/manifest.webmanifest)):** Precaches 14 shell assets (`toilet-pi-v12`), uses network-first with offline fallback, and explicitly bypasses `/ws` and `/auth/*`.
 
 ---
@@ -232,9 +232,9 @@ All five host-side integrations speak the same hub WebSocket protocol while adap
 ## 6. Shared Runner Toolkit & Host Machinery
 
 ### Resilient Connection Recovery (`runner-socket.js`)
-Shared by `toilet-pi.ts`, `supervisor.js`, `.claude-plugin/bridge.js`, `opencode/server/adapter.js`, and `optchat/src/runner.ts`:
+Shared by `toilet-pi.ts`, `supervisor.js`, `.claude-plugin/bridge.js`, `opencode/server/adapter.js`, and `optchat/src/runner.ts` via `createRunnerSocketFactory` and `createRunnerConnection`:
 - **DNS fallback:** Always tries system DNS first. On `EAI_AGAIN` only, falls back to the last verified `(protocol, port, hostname, address, family)` captured on `upgrade` and refreshed on `open`/`pong`, for up to 5 minutes (`PEER_MAX_AGE_MS`). Clears cache on `ENOTFOUND`, never borrows across host/port/protocol, and keeps TLS SNI, `Host` header, and certificate verification intact.
-- **Timeouts & heartbeats:** Enforces a 15s absolute handshake deadline (`CONNECT_TIMEOUT_MS`) covering DNS, TCP, TLS, and WS upgrade. Runners layer 25s ping / 10s pong heartbeats and jittered exponential backoff (up to 30s), stopping automatic reconnects on `replaced`, `released`, or policy close `1008`.
+- **Lifecycle, timeouts & heartbeats:** `createRunnerConnection` centralizes generation-guarded async `connect()`, 15s absolute handshake deadline (`CONNECT_TIMEOUT_MS`), 25s ping / 10s pong heartbeats, jittered exponential reconnect backoff (up to 30s, resetting after 30s uptime), and safe JSON `send()`, delegating runner-specific close policies (e.g., stopping on `replaced`, `released`, or policy close `1008`) to callbacks.
 - **TUI safety:** In [`toilet-pi.ts`](../toilet-pi.ts), when `ctx.hasUI` is true, stdout/stderr are never written to; errors appear in the `toilet-pi:status-bar` widget below the editor (which auto-hides 4s after reaching a healthy state). Headless runners log redacted diagnostics to stdout.
 
 ### Pi / OMP Dual-Runtime Isolation & Detached Launching

@@ -625,14 +625,14 @@ test("Bridge idle_prompt clears abortRequested, SessionEnd cleans up, and malfor
 				ws.emit("open");
 				// An abort between sending a channel prompt and its delivery applies to that turn.
 				ws.emit("message", JSON.stringify({ type: "input", inputId: "pending-1", text: "hello" }));
-				ws.emit("message", JSON.stringify({ type: "abort" }));
+				ws.emit("message", JSON.stringify({ type: "control_command", requestId: "abort-1", sessionGuid: "sess-abort", operation: "abort" }));
 				await bridge2.onHook({ hook_event_name: "UserPromptSubmit", session_id: "sess-abort",
 					prompt: '<channel source="toilet-pi" input_id="pending-1">hello</channel>' });
 				const stopped = await bridge2.onHook({ hook_event_name: "PreToolUse", session_id: "sess-abort", tool_name: "Bash" });
 				assert.equal(stopped?.continue, false);
 				assert(ws.sent.some(m => m.event?.input?.inputId === "pending-1" && m.event.input.state === "aborted"));
 				await bridge2.onHook({ hook_event_name: "PreToolUse", session_id: "sess-abort", tool_name: "Bash" });
-				ws.emit("message", JSON.stringify({ type: "abort" }));
+				ws.emit("message", JSON.stringify({ type: "control_command", requestId: "abort-1", sessionGuid: "sess-abort", operation: "abort" }));
 				await new Promise((r) => setTimeout(r, 20));
 				// Notification(idle_prompt) must clear #abortRequested
 				await bridge2.onHook({ hook_event_name: "Notification", session_id: "sess-abort", notification_type: "idle_prompt" });

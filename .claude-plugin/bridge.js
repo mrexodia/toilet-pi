@@ -20,17 +20,13 @@ import { chmodSync, unlinkSync, watch } from "node:fs";
 import { createServer } from "node:net";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
-import WebSocket from "ws";
 import { buildHistoryPage } from "../history-page.js";
-import { createRunnerSocketFactory } from "../runner-socket.js";
+import { createRunnerConnection } from "../runner-socket.js";
 import { buildConnectUrl, parseToiletPiInput, readToiletPiConfig, redactUrlTokens } from "../toilet-pi-config.js";
 import { endpoint, endpointIsFile, ensureRunDir, ipcSecret, isClaudeCode, isValidSessionId, parentOf, sessionEndpoint, verifyIpcAuth, windowsParentOf } from "./ipc.js";
 import { log, logToFile } from "./log.js";
 import { locateTranscript, Tail, Transcript, unwrapChannel, validateTranscriptPath } from "./transcript.js";
 
-const PING_MS = 25_000;
-const PONG_MS = 10_000;
-const MAX_RECONNECT_MS = 30_000;
 const HELLO_MESSAGES = 300;
 const DELIVERY_TIMEOUT_MS = Number(process.env.TOILET_PI_CLAUDE_DELIVERY_MS) || 30_000;
 const POLL_MS = 1000;
@@ -128,22 +124,45 @@ export class Bridge {
 	#claudePid = null;
 	#ipcSecret = null;
 
-	#ws;
+	#connection;
 	#stopped = false;
 	#terminating = false;
-	#reconnectAttempt = 0;
-	#reconnectTimer;
-	#heartbeat;
-	#pongTimeout;
-	#connectedAt = 0;
-	#lastPongAt = 0;
 	#timers = [];
 
 	/** @param {{ mcp: import("./mcp.js").StdioMcp, createSocket?: (url: string) => any, exitOnStop?: boolean }} options */
 	constructor({ mcp, createSocket, exitOnStop = true }) {
 		this.#mcp = mcp;
-		this.#createSocket = createSocket ?? createRunnerSocketFactory({ log: (text) => log(text) });
 		this.#exitOnStop = exitOnStop;
+		this.#connection = createRunnerConnection({
+			createSocket,
+			log: (text) => log(text),
+			canConnect: () => !this.#stopped && this.#session !== null,
+			getUrl: () => this.#connectUrl(),
+			onMissingUrl: () => {
+				log("no connect URL: set the plugin's machine connect URL (/plugin → toilet-pi → configure), run `/toilet-pi setup` in pi, or set TOILET_PI_SERVER_URL");
+				return 30_000;
+			},
+			onBeforeConnect: ({ attempt, url }) => {
+				log(`connecting to ${redactUrlTokens(url)}${attempt > 0 ? ` (attempt ${attempt + 1})` : ""}`);
+			},
+			onOpen: () => {
+				log(`connected as ${this.#session?.sessionGuid}`);
+				this.#sendHello();
+			},
+			onMessage: (message) => this.#onServerMessage(message),
+			onClose: ({ code, reason, lifetimeMs }) => {
+				log(`disconnected (${code}${reason ? `: ${reason}` : ""}); connected for ${lifetimeMs}ms`);
+				for (const [, input] of this.#inputs) {
+					if (input.state === "submitted" || input.state === "running") input.state = "unknown";
+				}
+				if (this.#stopped || code === 1008) return false;
+				if (reason === "replaced") return 60_000;
+			},
+			onError: (error, phase) => {
+				const msg = redactUrlTokens(error instanceof Error ? error.message : String(error));
+				log(phase === "socket" ? `socket error: ${msg}` : phase === "create" ? `failed to create socket: ${msg}` : `${phase}: ${msg}`);
+			},
+		});
 		mcp.onNotification = (method, params) => this.#onClaudeNotification(method, params);
 		mcp.onClose = () => void this.stop();
 	}
@@ -440,7 +459,7 @@ export class Bridge {
 		await this.#pull({ silent: true, tail: this.#tail, generation });
 		log(previous ? `session changed ${previous} → ${sessionGuid}` : `session ${sessionGuid} (transcript ${validTranscriptPath ?? "unknown"})`);
 		this.#disconnect("session changed");
-		this.#reconnectAttempt = 0;
+		this.#connection.resetAttempt();
 		await this.#connect();
 	}
 
@@ -882,127 +901,15 @@ export class Bridge {
 	}
 
 	async #connect() {
-		if (this.#stopped || this.#ws !== undefined || this.#session === null) return;
-		const url = await this.#connectUrl();
-		if (this.#stopped || this.#ws !== undefined || this.#session === null) return;
-		if (url === undefined) {
-			log("no connect URL: set the plugin's machine connect URL (/plugin → toilet-pi → configure), run `/toilet-pi setup` in pi, or set TOILET_PI_SERVER_URL");
-			this.#scheduleReconnect(30_000);
-			return;
-		}
-		log(`connecting to ${redactUrlTokens(url)}${this.#reconnectAttempt > 0 ? ` (attempt ${this.#reconnectAttempt + 1})` : ""}`);
-		this.#lastPongAt = 0;
-		let ws;
-		try {
-			ws = this.#createSocket(url);
-		} catch (error) {
-			log(`failed to create socket: ${redactUrlTokens(error instanceof Error ? error.message : String(error))}`);
-			this.#scheduleReconnect();
-			return;
-		}
-		this.#ws = ws;
-		ws.on("open", () => {
-			if (this.#ws !== ws) return;
-			this.#connectedAt = Date.now();
-			this.#startHeartbeat(ws);
-			log(`connected as ${this.#session?.sessionGuid}`);
-			this.#sendHello();
-		});
-		ws.on("message", (data) => {
-			if (this.#ws !== ws) return;
-			let message;
-			try {
-				message = JSON.parse(String(data));
-			} catch {
-				return;
-			}
-			void this.#onServerMessage(message).catch((error) => log(redactUrlTokens(error instanceof Error ? error.message : String(error))));
-		});
-		ws.on("close", (code, reason) => {
-			if (this.#ws !== ws) return;
-			this.#ws = undefined;
-			this.#clearHeartbeat();
-			const lifetime = this.#connectedAt ? Date.now() - this.#connectedAt : 0;
-			this.#connectedAt = 0;
-			if (lifetime >= 30_000) this.#reconnectAttempt = 0;
-			const why = reason.toString();
-			log(`disconnected (${code}${why ? `: ${why}` : ""}); connected for ${lifetime}ms`);
-			for (const [inputId, input] of this.#inputs) if (input.state === "submitted" || input.state === "running") input.state = "unknown";
-			if (this.#stopped || code === 1008) return;
-			this.#scheduleReconnect(why === "replaced" ? 60_000 : undefined);
-		});
-		ws.on("error", (error) => {
-			if (this.#ws === ws) log(`socket error: ${redactUrlTokens(error instanceof Error ? error.message : String(error))}`);
-		});
+		await this.#connection.connect();
 	}
 
 	#disconnect(reason) {
-		if (this.#reconnectTimer !== undefined) clearTimeout(this.#reconnectTimer);
-		this.#reconnectTimer = undefined;
-		this.#clearHeartbeat();
-		const ws = this.#ws;
-		this.#ws = undefined;
-		if (ws !== undefined) {
-			ws.removeAllListeners("message");
-			ws.on("error", () => {});
-			ws.close(1000, reason);
-		}
-	}
-
-	#scheduleReconnect(delay) {
-		if (this.#reconnectTimer !== undefined || this.#stopped) return;
-		const base = delay ?? Math.min(MAX_RECONNECT_MS, 1000 * 2 ** Math.min(this.#reconnectAttempt, 5));
-		const ms = Math.round(base * (0.8 + Math.random() * 0.4));
-		this.#reconnectTimer = setTimeout(() => {
-			this.#reconnectTimer = undefined;
-			this.#reconnectAttempt += 1;
-			void this.#connect().catch((error) => {
-				log(`reconnect failed: ${redactUrlTokens(error instanceof Error ? error.message : String(error))}`);
-				this.#scheduleReconnect();
-			});
-		}, ms);
-	}
-
-	#startHeartbeat(ws) {
-		this.#clearHeartbeat();
-		ws.on("pong", () => {
-			if (this.#ws !== ws) return;
-			this.#lastPongAt = Date.now();
-			if (this.#pongTimeout !== undefined) clearTimeout(this.#pongTimeout);
-			this.#pongTimeout = undefined;
-		});
-		this.#heartbeat = setInterval(() => {
-			if (this.#ws !== ws || ws.readyState !== WebSocket.OPEN) return this.#clearHeartbeat();
-			try {
-				ws.ping();
-				if (this.#pongTimeout !== undefined) clearTimeout(this.#pongTimeout);
-				this.#pongTimeout = setTimeout(() => {
-					this.#pongTimeout = undefined;
-					if (this.#ws !== ws) return;
-					log("heartbeat timed out; reconnecting");
-					ws.terminate();
-				}, PONG_MS);
-			} catch {
-				ws.terminate();
-			}
-		}, PING_MS);
-	}
-
-	#clearHeartbeat() {
-		if (this.#heartbeat !== undefined) clearInterval(this.#heartbeat);
-		if (this.#pongTimeout !== undefined) clearTimeout(this.#pongTimeout);
-		this.#heartbeat = undefined;
-		this.#pongTimeout = undefined;
+		this.#connection.disconnect(reason);
 	}
 
 	#send(payload) {
-		const ws = this.#ws;
-		if (ws === undefined || ws.readyState !== WebSocket.OPEN) return;
-		try {
-			ws.send(JSON.stringify(payload));
-		} catch {
-			ws.terminate();
-		}
+		this.#connection.send(payload);
 	}
 
 	#emit(event) {
@@ -1089,12 +996,7 @@ export class Bridge {
 			const inputId = typeof message.inputId === "string" && message.inputId !== "" ? message.inputId : randomUUID();
 			return this.#dispatch(inputId, String(message.text ?? ""), "steer");
 		}
-		if (type === "abort" || type === "abort_and_release") return this.#abort();
-		if (type === "terminate_session") {
-			// The web UI's close-session action: the hub has already told the user it is closing.
-			if (this.#canTerminate()) return this.#terminate();
-			return this.#notice({ role: "assistant", stopReason: "error", text: `Error: ${this.#cannotTerminate()}` });
-		}
+		if (type === "abort_and_release") return this.#abort();
 		if (type === "start_background_session") {
 			return this.#send({ type: "runner_status", requestId: message.requestId, status: "error", error: "Claude Code sessions cannot launch new sessions" });
 		}

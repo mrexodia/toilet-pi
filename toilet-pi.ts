@@ -5,7 +5,7 @@ import { supportsSettlementVersion } from "./settlement-version.js";
 import { createModelController } from "./model-control.js";
 import { createInputTracker } from "./input-tracker.js";
 import { buildHistoryPage } from "./history-page.js";
-import { createRunnerSocketFactory } from "./runner-socket.js";
+import { createRunnerConnection } from "./runner-socket.js";
 import { detectRunnerRuntime } from "./runner-runtime.js";
 import { WebSocket } from "ws";
 import type {
@@ -45,9 +45,6 @@ const STATUS_HIDE_DELAY_MS = parseNonNegativeIntEnv(
 );
 const LAUNCH_REQUEST_ID = process.env.TOILET_PI_LAUNCH_REQUEST_ID || null;
 const MAX_SERVER_TEXT_BYTES = 50 * 1024;
-const WS_PING_INTERVAL_MS = 25_000;
-const WS_PONG_TIMEOUT_MS = 10_000;
-const MAX_RECONNECT_DELAY_MS = 30_000;
 const MAX_TRACKED_TOOL_CALLS = 256;
 const MAX_SERVER_HISTORY_BYTES = Math.max(
   1024,
@@ -56,7 +53,7 @@ const MAX_SERVER_HISTORY_BYTES = Math.max(
 const SERVER_TEXT_TRUNCATION_SUFFIX = "\n... (truncated for toilet-pi at 50KB)";
 
 interface ServerMessage {
-  type: "input" | "abort" | "abort_and_release" | "terminate_session" | "session_request" | "control_command" | "start_background_session";
+  type: "input" | "abort_and_release" | "session_request" | "control_command" | "start_background_session";
   hostId?: string;
   cwd?: string;
   createNew?: boolean;
@@ -108,18 +105,10 @@ interface ToolCallInfo {
 type SanitizedMessage = WebMessage | WebToolResultMessage;
 
 export default function (pi: ExtensionAPI) {
-  let ws: WebSocket | null = null;
-  let reconnectTimer: NodeJS.Timeout | null = null;
-  let heartbeatTimer: NodeJS.Timeout | null = null;
-  let pongTimeout: NodeJS.Timeout | null = null;
   let ctx: ExtensionContext | null = null;
   let currentSessionGuid: string | null = null;
   let lastStreamText: string | null = null;
   let lastThinkingText: string | null = null;
-  let reconnectAttempt = 0;
-  let connectedAt = 0;
-  let lastPongAt = 0;
-  let connectGeneration = 0;
   let lifecycleGeneration = 0;
   let shuttingDown = false;
   let releasing = false;
@@ -134,7 +123,60 @@ export default function (pi: ExtensionAPI) {
   let statusWidgetMounted = false;
   let requestStatusRender: (() => void) | null = null;
   const recentLogs: string[] = [];
-  const createSocket = createRunnerSocketFactory({ log: (text: string) => logError(`WebSocket ${text}`) });
+  const connection = createRunnerConnection({
+    log: (text: string) => logError(text),
+    canConnect: () => !!ctx && !shuttingDown,
+    getUrl: async () => {
+      const myLifecycleGeneration = lifecycleGeneration;
+      const loadedConfig = await loadConnectionConfig();
+      if (myLifecycleGeneration !== lifecycleGeneration || !ctx || shuttingDown) return null;
+      connectionConfig = loadedConfig;
+      return getConnectUrl();
+    },
+    onMissingUrl: () => {
+      if (!ctx || shuttingDown) return false;
+      updateStatus("unconfigured", false);
+      if (REQUIRE_SERVER) safeShutdownContext(ctx);
+      return false;
+    },
+    onBeforeConnect: ({ attempt }) => {
+      updateStatus(`connecting ${attempt > 0 ? `(${attempt + 1})` : ""}`.trim(), false);
+    },
+    onOpen: () => {
+      updateStatus(`${ROLE}`, true);
+      log(`WebSocket connected as ${ROLE}`);
+      sendHello();
+      syncSessionName(true);
+      syncPendingMessages(true);
+    },
+    onMessage: (message: ServerMessage) => handleServerMessage(message),
+    onClose: async ({ code, reason, lifetimeMs, lastPongAgeMs }) => {
+      if (shuttingDown) return false;
+      const detail = `disconnected (${code}${reason ? `: ${reason}` : ""})`;
+      logError(`WebSocket ${detail}; connected for ${lifetimeMs}ms; last pong ${lastPongAgeMs !== null ? `${lastPongAgeMs}ms ago` : "not received"}`);
+      updateStatus(detail, false);
+      if (reason === "replaced") {
+        logError("Another pi instance connected with this session ID; automatic reconnect stopped");
+        if (REQUIRE_SERVER) await shutdownBackgroundProcess("replaced");
+        return false;
+      }
+      if (reason === "released" || code === 1008) {
+        if (REQUIRE_SERVER) await shutdownBackgroundProcess(reason || "connection rejected");
+        return false;
+      }
+    },
+    onReconnectScheduled: (delayMs) => {
+      log(`WebSocket reconnecting in ${delayMs}ms`);
+      updateStatus(`disconnected; reconnecting in ${(delayMs / 1000).toFixed(1)}s`, false);
+    },
+    onError: (error, phase) => {
+      const msg = error instanceof Error ? error.message : String(error);
+      logError(phase === "message" ? `Failed to handle server message: ${msg}` : `WebSocket ${phase === "socket" ? "error" : `${phase} failed`}: ${msg}`);
+    },
+    onSendError: (error) => {
+      logError(`WebSocket send failed; terminating socket: ${error instanceof Error ? error.message : String(error)}`);
+    },
+  });
   let sessionContextTokens: number | null = null;
   let sessionCostUsd: number | null = null;
   const modelController = createModelController({
@@ -178,7 +220,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   function isOpen() {
-    return ws?.readyState === WebSocket.OPEN;
+    return connection.isOpen();
   }
 
   async function loadConnectionConfig() {
@@ -349,18 +391,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   function send(payload: unknown) {
-    if (!isOpen()) return;
-    try {
-      ws?.send(JSON.stringify(payload));
-    } catch (error) {
-      logError(`WebSocket send failed; terminating socket: ${error instanceof Error ? error.message : String(error)}`);
-      // Force the close/reconnect path when a half-open socket rejects a send.
-      try {
-        ws?.terminate();
-      } catch {
-        // Ignore.
-      }
-    }
+    connection.send(payload);
   }
 
   function getSessionGuid(context: ExtensionContext | null = ctx) {
@@ -544,46 +575,6 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
-  function clearSocketHeartbeat() {
-    if (heartbeatTimer) {
-      clearInterval(heartbeatTimer);
-      heartbeatTimer = null;
-    }
-    if (pongTimeout) {
-      clearTimeout(pongTimeout);
-      pongTimeout = null;
-    }
-  }
-
-  function startSocketHeartbeat(socket: WebSocket) {
-    clearSocketHeartbeat();
-    socket.on("pong", () => {
-      if (ws !== socket) return;
-      lastPongAt = Date.now();
-      if (pongTimeout) clearTimeout(pongTimeout);
-      pongTimeout = null;
-    });
-    heartbeatTimer = setInterval(() => {
-      if (ws !== socket || socket.readyState !== WebSocket.OPEN) {
-        clearSocketHeartbeat();
-        return;
-      }
-      try {
-        socket.ping();
-        if (pongTimeout) clearTimeout(pongTimeout);
-        pongTimeout = setTimeout(() => {
-          pongTimeout = null;
-          if (ws !== socket) return;
-          logError("WebSocket heartbeat timed out; reconnecting");
-          socket.terminate();
-        }, WS_PONG_TIMEOUT_MS);
-      } catch (error) {
-        logError(`WebSocket ping failed; terminating socket: ${error instanceof Error ? error.message : String(error)}`);
-        socket.terminate();
-      }
-    }, WS_PING_INTERVAL_MS);
-  }
-
   function safeShutdownContext(context: ExtensionContext | null = ctx) {
     if (!context || typeof context.shutdown !== "function") return;
     try {
@@ -597,149 +588,11 @@ export default function (pi: ExtensionAPI) {
   }
 
   function closeSocket(reason = "reset") {
-    connectGeneration += 1;
-    clearSocketHeartbeat();
-    if (!ws) return;
-    const socket = ws;
-    ws = null;
-    connectedAt = 0;
-    lastPongAt = 0;
-    try {
-      // Keep shared transport cleanup listeners, including the connection deadline.
-      // Other extension callbacks ignore this socket once ws is cleared.
-      socket.removeAllListeners("message");
-      // Closing during the opening handshake emits an asynchronous error in ws.
-      // Keep a no-op listener attached so shutdown cannot crash the pi process.
-      socket.on("error", () => {});
-      socket.close(1000, reason);
-    } catch {
-      // Ignore.
-    }
+    connection.disconnect(reason);
   }
 
   async function connect(force = false) {
-    if (!ctx || shuttingDown) return;
-
-    if (force) closeSocket("session changed");
-
-    const myConnectGeneration = ++connectGeneration;
-    const myLifecycleGeneration = lifecycleGeneration;
-    const loadedConfig = await loadConnectionConfig();
-    if (
-      myConnectGeneration !== connectGeneration ||
-      myLifecycleGeneration !== lifecycleGeneration ||
-      !ctx ||
-      shuttingDown
-    ) {
-      return;
-    }
-    connectionConfig = loadedConfig;
-    const connectUrl = getConnectUrl();
-    if (!connectUrl) {
-      updateStatus("unconfigured", false);
-      if (REQUIRE_SERVER) safeShutdownContext(ctx);
-      return;
-    }
-
-    if (
-      ws &&
-      (ws.readyState === WebSocket.OPEN ||
-        ws.readyState === WebSocket.CONNECTING)
-    ) {
-      return;
-    }
-
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
-
-    updateStatus(
-      `connecting ${reconnectAttempt > 0 ? `(${reconnectAttempt + 1})` : ""}`.trim(),
-      false,
-    );
-    connectedAt = 0;
-    lastPongAt = 0;
-    const socket = createSocket(connectUrl);
-    ws = socket;
-
-    socket.on("open", () => {
-      if (ws !== socket || shuttingDown) return;
-      connectedAt = Date.now();
-      startSocketHeartbeat(socket);
-      updateStatus(`${ROLE}`, true);
-      log(`WebSocket connected as ${ROLE}`);
-      sendHello();
-      syncSessionName(true);
-      syncPendingMessages(true);
-    });
-
-    socket.on("message", async (data: Buffer) => {
-      if (ws !== socket) return;
-      let message: ServerMessage;
-      try {
-        message = JSON.parse(data.toString());
-      } catch {
-        return;
-      }
-      try {
-        await handleServerMessage(message);
-      } catch (error) {
-        logError(`Failed to handle server message: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    });
-
-    socket.on("close", async (code, reason) => {
-      if (ws !== socket) return;
-      try {
-        ws = null;
-        clearSocketHeartbeat();
-        const connectionLifetimeMs = connectedAt ? Date.now() - connectedAt : 0;
-        connectedAt = 0;
-        if (connectionLifetimeMs >= 30_000) reconnectAttempt = 0;
-        if (shuttingDown) return;
-        const closeReason = reason.toString();
-        const detail = `disconnected (${code}${closeReason ? `: ${closeReason}` : ""})`;
-        logError(`WebSocket ${detail}; connected for ${connectionLifetimeMs}ms; last pong ${lastPongAt ? `${Date.now() - lastPongAt}ms ago` : "not received"}`);
-        updateStatus(detail, false);
-        if (closeReason === "replaced") {
-          logError("Another pi instance connected with this session ID; automatic reconnect stopped");
-          if (REQUIRE_SERVER) await shutdownBackgroundProcess("replaced");
-          return;
-        }
-        if (closeReason === "released" || code === 1008) {
-          if (REQUIRE_SERVER) await shutdownBackgroundProcess(closeReason || "connection rejected");
-          return;
-        }
-        scheduleReconnect();
-      } catch (error) {
-        logError(`WebSocket close handler failed: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    });
-
-    socket.on("error", (error) => {
-      if (ws === socket) logError(`WebSocket error: ${error.message}`);
-      // The close handler handles reconnect/exit behavior.
-    });
-  }
-
-  function scheduleReconnect() {
-    if (reconnectTimer || shuttingDown) return;
-    const baseDelay = Math.min(
-      MAX_RECONNECT_DELAY_MS,
-      1000 * 2 ** Math.min(reconnectAttempt, 5),
-    );
-    const delayMs = Math.round(baseDelay * (0.8 + Math.random() * 0.4));
-    log(`WebSocket reconnecting in ${delayMs}ms`);
-    updateStatus(`disconnected; reconnecting in ${(delayMs / 1000).toFixed(1)}s`, false);
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null;
-      reconnectAttempt += 1;
-      connect().catch((error) => {
-        logError(`WebSocket reconnect failed: ${error instanceof Error ? error.message : String(error)}`);
-        scheduleReconnect();
-      });
-    }, delayMs);
+    await connection.connect(force, "session changed");
   }
 
   async function verifyConnectionConfig(config: {
@@ -830,7 +683,7 @@ export default function (pi: ExtensionAPI) {
     const config = parseToiletPiInput(input);
     await verifyConnectionConfig(config);
     connectionConfig = await writeToiletPiConfig(config);
-    reconnectAttempt = 0;
+    connection.resetAttempt();
     shuttingDown = false;
     await connect(true);
     if (context.hasUI) {
@@ -905,15 +758,6 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    if (message.type === "abort") {
-      try {
-        await Promise.resolve(ctx.abort());
-      } catch (error) {
-        logError(`Abort failed: ${error instanceof Error ? error.message : String(error)}`);
-      }
-      return;
-    }
-
     if (message.type === "abort_and_release") {
       try {
         if (ROLE === "background") {
@@ -923,15 +767,6 @@ export default function (pi: ExtensionAPI) {
         }
       } catch (error) {
         logError(`Abort/release failed: ${error instanceof Error ? error.message : String(error)}`);
-      }
-      return;
-    }
-
-    if (message.type === "terminate_session") {
-      try {
-        await terminateSession();
-      } catch (error) {
-        logError(`Terminate session failed: ${error instanceof Error ? error.message : String(error)}`);
       }
       return;
     }
@@ -1039,10 +874,6 @@ export default function (pi: ExtensionAPI) {
   async function terminateSession() {
     if (!ctx || shuttingDown) return;
     shuttingDown = true;
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
     if (sessionStatePoller) {
       clearInterval(sessionStatePoller);
       sessionStatePoller = null;
@@ -1063,10 +894,6 @@ export default function (pi: ExtensionAPI) {
   async function shutdownBackgroundProcess(_reason: string) {
     if (!ctx || shuttingDown) return;
     shuttingDown = true;
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
     if (sessionStatePoller) {
       clearInterval(sessionStatePoller);
       sessionStatePoller = null;
@@ -1580,18 +1407,12 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_shutdown", async () => {
     lifecycleGeneration += 1;
-    connectGeneration += 1;
     shuttingDown = true;
     releasing = false;
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
     if (sessionStatePoller) {
       clearInterval(sessionStatePoller);
       sessionStatePoller = null;
     }
-    clearSocketHeartbeat();
     closeSocket("session shutdown");
     clearStatusBar();
     inputTracker.reset();
@@ -1626,7 +1447,7 @@ export default function (pi: ExtensionAPI) {
           const status = connectionConfig
             ? isOpen()
               ? "connected"
-              : ws?.readyState === WebSocket.CONNECTING
+              : connection.getSocket()?.readyState === WebSocket.CONNECTING
                 ? "connecting"
                 : "disconnected"
             : "unconfigured";

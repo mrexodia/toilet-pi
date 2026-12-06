@@ -3,24 +3,27 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { WebSocketServer, type WebSocket } from 'ws'
+import type { ConnectionAuth } from '../shared/auth.js'
 import {
-  ADMIN_COOKIE_MAX_AGE_SECONDS,
-  ADMIN_COOKIE_NAME,
-  clearCookie,
-  createAdminSessionToken,
-  createMachineToken,
-  getConnectionAuthFromToken,
-  hasMatchingToken,
-  serializeCookie,
-  verifyAdminSessionCookie,
-  type ConnectionAuth,
-} from '../shared/auth.js'
+  authorizeWebSocketCredentials,
+  createMessageQueue,
+  getSecurityHeaders,
+  handleAuthEndpoint,
+  MAX_AUTH_BODY_BYTES,
+  safeGetOrigin,
+  type AuthEndpoint,
+} from '../shared/http.js'
 import { createServerCore } from '../shared/server-core.js'
-import { authenticateOrchestratorHeader, issueOrchestratorToken } from '../shared/orchestrator-auth.js'
 import type { ServerConfig, Timers } from '../shared/types.js'
 import { createNodeTransport, type NodeTransport } from './transport.js'
 
-const MAX_REQUEST_BODY_BYTES = 16 * 1024
+const AUTH_ENDPOINTS: Record<string, AuthEndpoint> = {
+  '/auth/login': 'login',
+  '/auth/logout': 'logout',
+  '/auth/status': 'status',
+  '/auth/machine-token': 'machine-token',
+  '/auth/orchestrator-token': 'orchestrator-token',
+}
 
 export class HttpError extends Error {
   readonly statusCode: number
@@ -91,7 +94,10 @@ export function createNodeServer(options: NodeServerOptions): NodeServerInstance
   const core = createServerCore(transport, timers, config)
   const connectionIds = new WeakMap<WebSocket, string>()
   const connectionAuth = new WeakMap<WebSocket, ConnectionAuth>()
-  const messageQueues = new Map<string, Promise<void>>()
+  const messages = createMessageQueue(
+    (connId, payload) => core.onMessage(connId, payload),
+    (connId, error) => log(`message handling failed for ${connId}: ${error instanceof Error ? error.message : String(error)}`),
+  )
 
   const server = createServer(async (req, res) => {
     let isAuthPath = false
@@ -99,38 +105,27 @@ export function createNodeServer(options: NodeServerOptions): NodeServerInstance
       const requestUrl = getRequestUrl(req)
       isAuthPath = requestUrl.pathname.startsWith('/auth/')
 
-      if (requestUrl.pathname === '/auth/login') {
-        await handleLoginRequest(req, res)
-        return
-      }
-
-      if (requestUrl.pathname === '/auth/logout') {
-        await handleLogoutRequest(req, res)
-        return
-      }
-
-      if (requestUrl.pathname === '/auth/status') {
-        await handleStatusRequest(req, res)
-        return
-      }
-
-      if (requestUrl.pathname === '/auth/orchestrator-token') {
-        if (req.method !== 'POST') {
-          sendMethodNotAllowed(res, 'POST')
-          return
-        }
-        const result = await issueOrchestratorToken(
+      const authEndpoint = AUTH_ENDPOINTS[requestUrl.pathname]
+      if (authEndpoint) {
+        const rawContentType = req.headers['content-type']
+        const result = await handleAuthEndpoint(authEndpoint, {
+          method: req.method || '',
           serverToken,
-          req.headers.cookie || null,
-          isAllowedWebSocketOrigin(req),
-          await readRequestBody(req),
-        )
-        sendJson(res, result.status, result.data, { cacheControl: 'no-store' })
-        return
-      }
-
-      if (requestUrl.pathname === '/auth/machine-token') {
-        await handleMachineTokenRequest(req, res)
+          cookieHeader: req.headers.cookie || null,
+          originAllowed: isAllowedWebSocketOrigin(req),
+          isSecure: isSecureRequest(req),
+          contentType: Array.isArray(rawContentType) ? rawContentType[0] : rawContentType,
+          readBody: () => readRequestBodyLimited(req),
+          randomId: () => randomUUID(),
+        })
+        if (result.kind === 'method-not-allowed') {
+          sendMethodNotAllowed(res, result.allow)
+        } else {
+          sendJson(res, result.status, result.data, {
+            cacheControl: 'no-store',
+            ...(result.setCookie ? { setCookie: result.setCookie } : {}),
+          })
+        }
         return
       }
 
@@ -213,7 +208,13 @@ export function createNodeServer(options: NodeServerOptions): NodeServerInstance
         return
       }
 
-      const auth = await authorizeWebSocketRequest(req, requestUrl)
+      const auth = await authorizeWebSocketCredentials({
+        serverToken,
+        authorization: req.headers.authorization,
+        queryToken: requestUrl.searchParams.get('token'),
+        originAllowed: isAllowedWebSocketOrigin(req),
+        cookieHeader: req.headers.cookie,
+      })
       if (!auth) {
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n')
         socket.destroy()
@@ -263,23 +264,11 @@ export function createNodeServer(options: NodeServerOptions): NodeServerInstance
     core.onConnect(connId, remote, auth)
 
     ws.on('message', (data) => {
-      const payload = data.toString()
-      const previous = messageQueues.get(connId) || Promise.resolve()
-      const next = previous
-        .then(() => core.onMessage(connId, payload))
-        .catch((error) => {
-          log(`message handling failed for ${connId}: ${error instanceof Error ? error.message : String(error)}`)
-        })
-        .finally(() => {
-          if (messageQueues.get(connId) === next) {
-            messageQueues.delete(connId)
-          }
-        })
-      messageQueues.set(connId, next)
+      messages.enqueue(connId, data.toString())
     })
 
     ws.on('close', (code, reason) => {
-      messageQueues.delete(connId)
+      messages.clear(connId)
       core.onClose(connId)
       transport.unregister(connId)
       log(`socket closed: ${connId} code=${code} reason=${reason.toString() || '(none)'}`)
@@ -289,131 +278,6 @@ export function createNodeServer(options: NodeServerOptions): NodeServerInstance
       log(`socket error: ${error.message}`)
     })
   })
-
-  async function handleLoginRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (req.method !== 'POST') {
-      sendMethodNotAllowed(res, 'POST')
-      return
-    }
-
-    const body = await readRequestBody(req)
-    const token = extractTokenFromBody(body, req.headers['content-type'])
-    if (!hasMatchingToken(serverToken, token)) {
-      sendJson(res, 401, { ok: false, message: 'Unauthorized' }, { cacheControl: 'no-store' })
-      return
-    }
-
-    const sessionToken = await createAdminSessionToken(serverToken, {
-      expiresInSeconds: ADMIN_COOKIE_MAX_AGE_SECONDS,
-    })
-
-    sendJson(
-      res,
-      200,
-      { ok: true },
-      {
-        cacheControl: 'no-store',
-        setCookie: serializeCookie(ADMIN_COOKIE_NAME, sessionToken, {
-          path: '/',
-          httpOnly: true,
-          secure: isSecureRequest(req),
-          sameSite: 'Strict',
-          maxAge: ADMIN_COOKIE_MAX_AGE_SECONDS,
-        }),
-      },
-    )
-  }
-
-  async function handleLogoutRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (req.method !== 'POST') {
-      sendMethodNotAllowed(res, 'POST')
-      return
-    }
-
-    if (!isAllowedWebSocketOrigin(req)) {
-      sendJson(res, 403, { ok: false, message: 'Forbidden' }, { cacheControl: 'no-store' })
-      return
-    }
-
-    sendJson(
-      res,
-      200,
-      { ok: true },
-      {
-        cacheControl: 'no-store',
-        setCookie: clearCookie(ADMIN_COOKIE_NAME, {
-          path: '/',
-          httpOnly: true,
-          secure: isSecureRequest(req),
-          sameSite: 'Strict',
-        }),
-      },
-    )
-  }
-
-  async function handleStatusRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (req.method !== 'GET') {
-      sendMethodNotAllowed(res, 'GET')
-      return
-    }
-
-    const auth = await verifyAdminSessionCookie(
-      serverToken,
-      req.headers.cookie || null,
-      ADMIN_COOKIE_NAME,
-    )
-
-    sendJson(
-      res,
-      200,
-      {
-        authenticated: auth?.kind === 'admin',
-      },
-      { cacheControl: 'no-store' },
-    )
-  }
-
-  async function handleMachineTokenRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (req.method !== 'POST') {
-      sendMethodNotAllowed(res, 'POST')
-      return
-    }
-
-    if (!isAllowedWebSocketOrigin(req)) {
-      sendJson(res, 403, { ok: false, message: 'Forbidden' }, { cacheControl: 'no-store' })
-      return
-    }
-
-    const auth = await verifyAdminSessionCookie(
-      serverToken,
-      req.headers.cookie || null,
-      ADMIN_COOKIE_NAME,
-    )
-    if (auth?.kind !== 'admin') {
-      sendJson(res, 401, { ok: false, message: 'Unauthorized' }, { cacheControl: 'no-store' })
-      return
-    }
-
-    const machineToken = await createMachineToken(serverToken, randomUUID())
-    sendJson(
-      res,
-      200,
-      {
-        token: machineToken,
-      },
-      { cacheControl: 'no-store' },
-    )
-  }
-
-  async function authorizeWebSocketRequest(req: IncomingMessage, requestUrl: URL) {
-    if (req.headers.authorization) return authenticateOrchestratorHeader(serverToken, req.headers.authorization)
-    const bearerAuth = await getConnectionAuthFromToken(serverToken, requestUrl.searchParams.get('token'))
-    if (bearerAuth?.kind === 'machine') return bearerAuth
-    if (bearerAuth) return null
-
-    if (!isAllowedWebSocketOrigin(req)) return null
-    return verifyAdminSessionCookie(serverToken, req.headers.cookie || null, ADMIN_COOKIE_NAME)
-  }
 
   function getRequestUrl(req: IncomingMessage): URL {
     const baseUrl = getRequestBaseUrl(req)
@@ -460,10 +324,7 @@ export function createNodeServer(options: NodeServerOptions): NodeServerInstance
   }
 
   function getExpectedBrowserOrigin(req: IncomingMessage): string {
-    if (explicitPublicOrigin) {
-      return explicitPublicOrigin
-    }
-    return getRequestBaseUrl(req)
+    return explicitPublicOrigin || getRequestBaseUrl(req)
   }
 
   function isSecureRequest(req: IncomingMessage): boolean {
@@ -508,70 +369,20 @@ export function getContentType(filePath: string): string {
   return 'text/plain; charset=utf-8'
 }
 
-function safeGetOrigin(value: string): string | null {
-  try {
-    return new URL(value).origin
-  } catch {
-    return null
-  }
-}
-
-async function readRequestBody(req: IncomingMessage): Promise<string> {
+async function readRequestBodyLimited(
+  req: IncomingMessage,
+): Promise<{ ok: true; body: string } | { ok: false }> {
   const chunks: Buffer[] = []
   let total = 0
   for await (const chunk of req) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     total += buffer.length
-    if (total > MAX_REQUEST_BODY_BYTES) {
-      throw new HttpError(413, 'Payload too large')
+    if (total > MAX_AUTH_BODY_BYTES) {
+      return { ok: false }
     }
     chunks.push(buffer)
   }
-  return Buffer.concat(chunks).toString('utf8')
-}
-
-function extractTokenFromBody(body: string, contentType: string | string[] | undefined): string | null {
-  const normalizedType = Array.isArray(contentType) ? contentType[0] : contentType || ''
-  if (normalizedType.includes('application/json')) {
-    try {
-      const parsed = JSON.parse(body)
-      return typeof parsed?.token === 'string' ? parsed.token : null
-    } catch {
-      return null
-    }
-  }
-
-  if (normalizedType.includes('application/x-www-form-urlencoded')) {
-    return new URLSearchParams(body).get('token')
-  }
-
-  try {
-    const parsed = JSON.parse(body)
-    return typeof parsed?.token === 'string' ? parsed.token : null
-  } catch {
-    return new URLSearchParams(body).get('token')
-  }
-}
-
-function getSecurityHeaders(contentType: string, cacheControl?: string): Record<string, string> {
-  return {
-    'Content-Type': contentType,
-    'Content-Security-Policy': [
-      "default-src 'self'",
-      "script-src 'self'",
-      "style-src 'self' 'unsafe-inline'",
-      "img-src 'self' data:",
-      "connect-src 'self' ws: wss:",
-      "object-src 'none'",
-      "base-uri 'none'",
-      "frame-ancestors 'none'",
-      "form-action 'self'",
-    ].join('; '),
-    'Referrer-Policy': 'no-referrer',
-    'X-Content-Type-Options': 'nosniff',
-    'X-Frame-Options': 'DENY',
-    ...(cacheControl ? { 'Cache-Control': cacheControl } : {}),
-  }
+  return { ok: true, body: Buffer.concat(chunks).toString('utf8') }
 }
 
 function sendBuffer(
