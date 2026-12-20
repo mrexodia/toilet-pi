@@ -3,7 +3,7 @@ import { access, open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { buildHistoryPage, selectPersistedBranch } from "./history-page.js";
+import { buildHistoryPage, messageFromEntry, selectPersistedBranch } from "./history-page.js";
 
 const parsedMessageLimit = Number.parseInt(
   process.env.TOILET_PI_MESSAGE_LIMIT || "",
@@ -115,8 +115,8 @@ export async function readSessionSnapshot(sessionFile, options = {}) {
   const parsed = await readSessionBranch(resolvedFile);
   if (!parsed) return null;
   const { header, entries, updatedAt } = parsed;
-  const history = entries.filter(e => e.type === "message").map(e => {
-    const message = sanitizeMessage(e.message, e.timestamp);
+  const history = entries.map(e => {
+    const message = sanitizeMessage(messageFromEntry(e), e.timestamp);
     return message && { ...message, ...(e.id ? { entryId: e.id } : {}) };
   }).filter(Boolean);
   let sessionName = null;
@@ -244,8 +244,9 @@ async function scanFileRange(sessionFile, state, { start = 0, end, skipFirstLine
       normalizeTimestamp(entry.message?.timestamp),
     );
 
-    if (entry.type === "message" && entry.message) {
-      const timestamp = normalizeTimestamp(entry.message.timestamp) || normalizeTimestamp(entry.timestamp);
+    const message = messageFromEntry(entry);
+    if (message) {
+      const timestamp = normalizeTimestamp(message.timestamp) || normalizeTimestamp(entry.timestamp);
       state.lastMessageAt = Math.max(state.lastMessageAt, timestamp);
     }
 
@@ -285,6 +286,7 @@ async function scanFileRange(sessionFile, state, { start = 0, end, skipFirstLine
         fastPath &&
         state.header &&
         !line.includes('"message"') &&
+        !line.includes('"custom_message"') &&
         !line.includes('"session_info"')
       ) {
         continue;
@@ -488,8 +490,9 @@ function sanitizeMessage(message, fallbackTimestamp) {
     return {
       role: "toolResult",
       timestamp: normalizeTimestamp(message.timestamp || fallbackTimestamp),
-      toolCallId: message.toolCallId,
+      ...(message.toolCallId !== undefined ? { toolCallId: message.toolCallId } : {}),
       toolName: message.toolName || "tool",
+      ...(message.isNotification === true ? { isNotification: true } : {}),
       text: extractToolResultText(message.content),
       isError: !!message.isError,
     };

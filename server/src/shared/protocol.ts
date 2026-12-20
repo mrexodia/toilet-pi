@@ -107,6 +107,7 @@ export interface AssistantHistoryMessage {
 export interface ToolResultHistoryMessage {
   entryId?: string
   role: 'toolResult'
+  isNotification?: boolean
   timestamp?: number
   toolCallId?: string
   toolName: string
@@ -582,6 +583,7 @@ function isSanitizedMessage(value: unknown): value is SanitizedMessage {
         isNonEmptyString(value.toolName) &&
         typeof value.text === 'string' &&
         typeof value.isError === 'boolean' &&
+        isOptionalBoolean(value.isNotification) &&
         isOptionalString(value.toolCallId) &&
         isOptionalNumber(value.durationMs)
       )

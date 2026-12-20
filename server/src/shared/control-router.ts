@@ -159,6 +159,7 @@ export function createControlRouter(deps: {
       messages: history.messages.map(m => ({ role: m.role, text: m.text, entryId: m.entryId, timestamp: m.timestamp,
         ...(m.role === 'assistant' ? { stopReason: m.stopReason } : {}),
         ...(m.role === 'toolResult' ? { toolName: m.toolName, isError: m.isError } : {}),
+        ...(m.role === 'toolResult' && m.isNotification ? { isNotification: true } : {}),
       } as typeof m)),
     } } : { sessionGuid: p.request.sessionGuid, status: 'requested' })
   }

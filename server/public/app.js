@@ -1152,7 +1152,7 @@ function getVisibleHistoryMessages(session, summary) {
 		? session.liveTurnStartHistoryIndex
 		: null;
 	if (startIndex == null || startIndex < 0) return history;
-	return history.filter((message, index) => index < startIndex || message.role === "user");
+	return history.filter((message, index) => index < startIndex || message.role === "user" || message.isNotification);
 }
 
 function getRenderedHistoryWindow(session, summary) {
@@ -1457,7 +1457,9 @@ function buildUsageTitle(session, summary) {
 }
 
 function renderToolMessage(message) {
-	return buildToolElement(message, {
+	// Extension names can collide with built-in tools that have special output formatting.
+	const tool = message.isNotification ? { ...message, toolName: `Extension: ${message.toolName}` } : message;
+	return buildToolElement(tool, {
 		timestamp: message?.timestamp || null,
 		isError: !!message?.isError,
 		isActive: false,
@@ -1565,7 +1567,7 @@ function formatToolHeader(tool) {
 		case "bash": {
 			const command = String(args.command || "...");
 			const timeout = args.timeout ? ` (timeout ${args.timeout}s)` : "";
-			return `$ ${command}${timeout}`;
+			return `$ ${command}${timeout}${args.background ? " [background]" : ""}`;
 		}
 		case "read": {
 			let suffix = "";

@@ -4,7 +4,7 @@ import { createBackgroundLauncher } from "./background-launcher.js";
 import { supportsSettlementVersion } from "./settlement-version.js";
 import { createModelController } from "./model-control.js";
 import { createInputTracker } from "./input-tracker.js";
-import { buildHistoryPage } from "./history-page.js";
+import { buildHistoryPage, messageFromEntry, transcriptMessage } from "./history-page.js";
 import { createRunnerConnection } from "./runner-socket.js";
 import { detectRunnerRuntime } from "./runner-runtime.js";
 import { WebSocket } from "ws";
@@ -82,6 +82,7 @@ interface WebMessage {
 
 interface WebToolResultMessage {
   role: "toolResult";
+  isNotification?: boolean;
   timestamp?: number;
   toolCallId?: string;
   toolName: string;
@@ -453,11 +454,12 @@ export default function (pi: ExtensionAPI) {
     const history: SanitizedMessage[] = [];
     const toolCalls = new Map<string, ToolCallInfo>();
     for (const entry of branch) {
-      if (entry.type !== "message") continue;
-      for (const toolCall of extractToolCalls(entry.message?.content)) {
+      const raw = messageFromEntry(entry);
+      if (!raw) continue;
+      for (const toolCall of extractToolCalls(raw.content)) {
         toolCalls.set(toolCall.toolCallId, toolCall);
       }
-      const message = sanitizeMessage(entry.message, toolCalls);
+      const message = sanitizeMessage(raw, toolCalls);
       if (message) history.push(message);
     }
     const limited = limitHistoryByBytes(history, MAX_SERVER_HISTORY_BYTES);
@@ -1275,7 +1277,7 @@ export default function (pi: ExtensionAPI) {
       }
     }
     const message = sanitizeMessage(
-      event.message,
+      transcriptMessage(event.message),
       pendingToolCalls,
       completedToolCalls,
     );
@@ -1543,6 +1545,7 @@ function sanitizeMessage(
       timestamp: message.timestamp,
       toolCallId: message.toolCallId,
       toolName: message.toolName || toolCall?.toolName || "tool",
+      ...(message.isNotification === true ? { isNotification: true } : {}),
       text: extractToolResultText(message.content) || toolCall?.text || "",
       isError: !!message.isError,
       args: toolCall?.args,

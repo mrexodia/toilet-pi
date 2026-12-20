@@ -1726,6 +1726,7 @@ function fitMessageToByteBudget(
       role: 'toolResult',
       toolName: message.toolName,
       isError: message.isError,
+      ...(message.isNotification ? { isNotification: true } : {}),
       text,
       ...(message.toolCallId !== undefined ? { toolCallId: message.toolCallId } : {}),
       ...(message.durationMs !== undefined ? { durationMs: message.durationMs } : {}),

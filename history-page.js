@@ -37,6 +37,36 @@ function truncateUtf8(text) {
   return { text: decoder.decode(bytes.subarray(0, end)) + TRUNCATION_SUFFIX, truncated: true };
 }
 
+/** Pi stores extension messages directly on the entry, unlike ordinary messages. */
+export function messageFromEntry(entry) {
+  if (entry?.type === "message") return transcriptMessage(entry.message);
+  if (entry?.type === "custom_message") return transcriptMessage({ ...entry, role: "custom" });
+  return null;
+}
+
+/** Use the existing literal-output wire format, not a user prompt or assistant Markdown.
+ * Only displayable content crosses the bridge, never arbitrary extension details. */
+export function transcriptMessage(message) {
+  if (message?.role !== "custom") return message;
+  if (message.display !== true) return null;
+  const text = typeof message.content === "string" ? message.content
+    : Array.isArray(message.content) ? message.content.map(part => {
+      if (part?.type === "text" && typeof part.text === "string") return part.text;
+      return part?.type === "image" ? "[image]" : "";
+    }).filter(Boolean).join("\n") : "";
+  if (!text.trim()) return null;
+  const name = typeof message.customType === "string" ? message.customType.trim().slice(0, 128) : "";
+  const details = message.details;
+  const timestamp = typeof message.timestamp === "string" ? Date.parse(message.timestamp) : message.timestamp;
+  return {
+    role: "toolResult", toolName: name || "extension", isNotification: true,
+    content: [{ type: "text", text }],
+    ...(Number.isFinite(timestamp) ? { timestamp } : {}),
+    isError: name === "pi-background-bash" && (!!details?.signal || !!details?.timedOutAfter || !!details?.userStopped ||
+      (typeof details?.exitCode === "number" && details.exitCode !== 0)),
+  };
+}
+
 /** Sanitized transcript of the branch, NOT reconstructed model context.
  * Compaction retainedTail is deliberately not expanded: its original messages
  * are already on the ancestor path. No abandoned branches are spliced in.
@@ -47,7 +77,7 @@ export function buildHistoryPage(entries, { source = "runtime-branch", complete 
   let truncated = false;
   for (const entry of entries) {
     if (!entry || typeof entry !== "object") continue;
-    let raw = entry.type === "message" ? entry.message : null;
+    let raw = messageFromEntry(entry);
     if (["compaction", "branch_summary"].includes(entry.type)) raw = {
       role: "assistant", content: `[${entry.type} summary]\n${entry.summary || ""}`, stopReason: "summary",
     };
@@ -81,6 +111,7 @@ export function buildHistoryPage(entries, { source = "runtime-branch", complete 
       ...(Number.isFinite(timestamp) ? { timestamp } : {}),
       ...(raw.role === "assistant" && raw.stopReason ? { stopReason: raw.stopReason } : {}),
       ...(raw.role === "toolResult" ? { toolName: raw.toolName || "tool", isError: !!raw.isError } : {}),
+      ...(raw.role === "toolResult" && raw.isNotification === true ? { isNotification: true } : {}),
     });
   }
 

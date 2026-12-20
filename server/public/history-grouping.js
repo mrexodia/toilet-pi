@@ -43,7 +43,7 @@ export function groupCollapsedHistory(history) {
 }
 
 function isAssistantTurnMessage(message) {
-	return message?.role === "assistant" || message?.role === "toolResult";
+	return message?.role === "assistant" || (message?.role === "toolResult" && !message.isNotification);
 }
 
 function isCollapsedTurnPhaseMessage(message) {

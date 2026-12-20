@@ -15,7 +15,7 @@ async function until(predicate) {
   }
 }
 
-async function fixture(t, { timeoutMs = 200 } = {}) {
+async function fixture(t, { timeoutMs = 200, branch = [] } = {}) {
   const state = { dnsError: null, pauseDns: false, stallUpgrade: false, lookups: 0, clients: [], connections: [], messages: [], logs: [], injected: [] };
   const server = createServer();
   const hub = new WebSocketServer({ noServer: true });
@@ -83,7 +83,7 @@ async function fixture(t, { timeoutMs = 200 } = {}) {
     isIdle: () => true, hasPendingMessages: () => false,
     sessionManager: {
       getSessionId: () => "stable-session", getSessionFile: () => null,
-      getSessionName: () => null, getCwd: () => "/fake", getBranch: () => [],
+      getSessionName: () => null, getCwd: () => "/fake", getBranch: () => branch,
     },
   };
   const stop = async () => handlers.get("session_shutdown")?.({}, context);
@@ -109,8 +109,30 @@ async function fixture(t, { timeoutMs = 200 } = {}) {
     getThinkingLevel: () => "off", sendUserMessage: (...args) => state.injected.push(args),
   });
   assert.equal(state.clients.length, 0, "extension registration must not open sockets");
-  return { state, start: () => handlers.get("session_start")({}, context), stop };
+  return { state, start: () => handlers.get("session_start")({}, context), stop,
+    messageEnd: (message) => handlers.get("message_end")({ message }, context) };
 }
+
+test("visible background completions are mirrored on connection and live without extension metadata", async (t) => {
+  const notice = { customType: "pi-background-bash", display: true,
+    content: "[Background process 42 exited with code 1]\n\nbuild failed",
+    details: { exitCode: 1, private: "not for the client" } };
+  const branch = [
+    { type: "custom_message", ...notice, timestamp: new Date(123).toISOString() },
+    { type: "custom_message", ...notice, display: false },
+  ];
+  const { state, start, messageEnd } = await fixture(t, { branch });
+  await start();
+  await until(() => state.messages.some(m => m.type === "hello"));
+  const expected = { role: "toolResult", isNotification: true, toolName: notice.customType,
+    text: notice.content, isError: true, timestamp: 123 };
+  assert.deepEqual(state.messages.find(m => m.type === "hello").history, [expected]);
+  await messageEnd({ role: "custom", ...notice, display: false });
+  await messageEnd({ role: "custom", ...notice, timestamp: 456 });
+  const live = () => state.messages.filter(m => m.event?.type === "message").map(m => m.event.message);
+  await until(() => live().length > 0);
+  assert.deepEqual(live(), [{ ...expected, timestamp: 456 }]);
+});
 
 test("extension reconnects through transient DNS failure, restores its identity, and does not replay inputs", async (t) => {
   const { state, start } = await fixture(t);

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  readSessionHistory,
   readSessionSnapshot,
   scanSessions,
 } from "../session-scanner.js";
@@ -64,6 +65,35 @@ test("scanSessions reuses immutable cached summaries and reparses changed files"
   } finally {
     await rm(fixture.sessionDir, { recursive: true, force: true });
   }
+});
+
+test("visible custom entries keep their IDs and timestamps in snapshots and paginated history", async (t) => {
+  const { sessionDir, sessionFile } = await createFixture();
+  t.after(() => rm(sessionDir, { recursive: true, force: true }));
+  const notice = { type: "custom_message", display: true, customType: "pi-background-bash",
+    content: "finished", details: { exitCode: 0, private: true } };
+  await appendFile(sessionFile, encodeEntries([
+    { ...notice, id: "one", timestamp: new Date(100).toISOString() },
+    { ...notice, id: "two", timestamp: 200, customType: "other-extension",
+      content: [{ type: "text", text: "result" }, { type: "image", data: "secret" }] },
+    { ...notice, id: "three", timestamp: 300, display: false },
+    { ...notice, id: "four", timestamp: 400, display: undefined },
+    { type: "custom", customType: "private-state", display: true, data: "secret", timestamp: 500 },
+  ]));
+  const expected = [
+    { role: "toolResult", isNotification: true, toolName: "pi-background-bash", isError: false,
+      timestamp: 100, entryId: "one", text: "finished" },
+    { role: "toolResult", isNotification: true, toolName: "other-extension", isError: false,
+      timestamp: 200, entryId: "two", text: "result\n[image]" },
+  ];
+  assert.deepEqual((await readSessionSnapshot(sessionFile)).history.slice(1), expected);
+  assert.deepEqual((await readSessionHistory(sessionFile)).messages.slice(1), expected);
+  const page = await readSessionHistory(sessionFile, { since: "one" });
+  assert.deepEqual(page.messages, expected.slice(1));
+  assert.equal(page.nextCursor, "two");
+  const [summary] = await scanSessions(sessionDir);
+  assert.equal(summary.lastMessageAt, 200);
+  assert.equal(summary.preview, "initial prompt");
 });
 
 test("readSessionSnapshot reads current history on demand", async () => {

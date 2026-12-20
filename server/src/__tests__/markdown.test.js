@@ -121,6 +121,21 @@ describe('assistant Markdown', () => {
 		expect(row.querySelector('.tool-body').textContent).toBe(output);
 		expect(row.querySelector('.tool-footer').textContent).toContain('Took 8.7s');
 	});
+	it('shows background completion output literally even when tool details are collapsed', () => {
+		const launch = { role: 'toolResult', toolName: 'bash', args: { command: 'build', background: true }, text: 'started' };
+		const notice = { role: 'toolResult', toolName: 'pi-background-bash', isNotification: true, isError: true,
+			text: '[Background process exited with code 1]\n**failed** <img src=x>' };
+		expect(renderMessage(launch).querySelector('.tool-header').textContent).toBe('$ build [background]');
+		setCollapseLiveTurnDetails(true);
+		try {
+			for (const summary of [undefined, { runnerStatus: 'starting' }]) {
+				const { fragments } = renderHistoryFragments({ liveTurnStartHistoryIndex: 0, history: [launch, notice] }, summary);
+				const row = fragments.at(-1);
+				expect(row.querySelector('.tool.error .tool-body').textContent).toBe(notice.text);
+				expect(row.querySelector('img,strong')).toBeNull();
+			}
+		} finally { setCollapseLiveTurnDetails(false); }
+	});
 	it('keeps delivered steering messages visible during a collapsed live turn', () => {
 		setCollapseLiveTurnDetails(true);
 		try {
