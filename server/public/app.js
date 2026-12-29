@@ -71,12 +71,10 @@ const menuBtnEl = document.getElementById("menu-btn");
 const sidebarCloseBtnEl = document.getElementById("sidebar-close");
 const sessionTitleEl = document.getElementById("session-title");
 const sessionSubtitleEl = document.getElementById("session-subtitle");
-const sessionPathEl = document.getElementById("session-path");
 const sessionWorkingIndicatorEl = document.getElementById("session-working-indicator");
 const headerMenuEl = document.getElementById("header-menu");
 const toggleLiveTurnDetailsBtnEl = document.getElementById("toggle-live-turn-details-btn");
 const newSessionBtnEl = document.getElementById("new-session-btn");
-const newSessionFabEl = document.getElementById("new-session-fab");
 const killSessionBtnEl = document.getElementById("kill-session-btn");
 const noticeBarEl = document.getElementById("notice-bar");
 const messagesEl = document.getElementById("messages");
@@ -90,6 +88,15 @@ const workingPlaceholderMetaEl = document.getElementById("working-placeholder-me
 const messageInputEl = document.getElementById("message-input");
 const sendBtnEl = document.getElementById("send-btn");
 const abortBtnEl = document.getElementById("abort-btn");
+const sidebarEl = document.getElementById("sidebar");
+const mainEl = document.getElementById("main");
+const emptyActionBtnEl = document.getElementById("empty-action-btn");
+const scrollBottomBtnEl = document.getElementById("scroll-bottom-btn");
+const composerDockEl = document.getElementById("composer-dock");
+const composerEl = document.getElementById("composer");
+const composerUsageEl = document.getElementById("composer-usage");
+const composerCostEl = document.getElementById("composer-cost");
+const modelControlsEl = document.getElementById("model-controls");
 const modelPickerRoot = document.getElementById("model-picker");
 const modelPicker = modelPickerRoot ? createModelPicker({ root: modelPickerRoot, send,
 	getSession: () => currentSession, notify: showNotice, label: document.getElementById("model-picker-label") }) : { receive() {}, sync() {} };
@@ -543,13 +550,14 @@ function setConnection(connected, suppressNotice = false) {
 
 function updateSidebarSummary() {
 	if (!isAuthenticated) {
-		sidebarSummaryEl.textContent = "Open toilet-pi and sign in with your admin token.";
+		sidebarSummaryEl.textContent = "";
 		return;
 	}
 	const connectedHosts = hosts.filter((host) => host.connected).length;
 	const sessionCount = flattenSessions().length;
 	if (ws?.readyState === WebSocket.OPEN) {
-		sidebarSummaryEl.textContent = `${connectedHosts} host${connectedHosts === 1 ? "" : "s"} • ${sessionCount} session${sessionCount === 1 ? "" : "s"}`;
+		const hostLabel = connectedHosts ? `${connectedHosts} host${connectedHosts === 1 ? "" : "s"} • ` : "";
+		sidebarSummaryEl.textContent = `${hostLabel}${sessionCount} session${sessionCount === 1 ? "" : "s"}`;
 	} else {
 		sidebarSummaryEl.textContent = "Waiting for server…";
 	}
@@ -834,33 +842,8 @@ function renderSessionBrowser() {
 	}
 
 	for (const session of sessions) {
-		const row = document.createElement("button");
-		row.type = "button";
-		row.className = `list-item ${session.sessionGuid === currentSessionGuid ? "active" : ""}`;
-		row.onclick = () => attachSession(session.sessionGuid, {
-			hostId: session.hostId,
-			hostname: session.hostname,
-			cwd: session.cwd,
-			hostConnected: session.hostConnected,
-			closeSidebar: true,
-		});
-
-		const projectLabel = getProjectLabel(session.cwd);
-		row.appendChild(makeTitleLine("item-title", projectLabel || getSessionTitle(session), formatSessionUsage(session)));
-		const detailLabel = getSessionDetailLabel(session);
-		if (detailLabel) row.appendChild(makeLine("item-subtitle", detailLabel));
-		row.appendChild(makeLine("item-meta", `${session.model || "no model"}${session.hostname ? ` • ${session.hostname}` : ""}`));
-		if (session.cwd) {
-			const pathEl = makeLine("item-path", session.cwd);
-			pathEl.title = session.cwd;
-			row.appendChild(pathEl);
-		}
-
-		const badges = document.createElement("div");
-		badges.className = "item-badges";
-		for (const badge of buildSessionBadges(session)) badges.appendChild(badge);
-		row.appendChild(badges);
-		browserListEl.appendChild(row);
+		const meta = [getProjectLabel(session.cwd), session.hostname].filter(Boolean).join(" • ");
+		browserListEl.appendChild(buildSessionRow(session, meta));
 	}
 }
 
@@ -875,54 +858,21 @@ function renderProjectBrowser() {
 		const card = document.createElement("section");
 		card.className = "project-card";
 
-		const header = document.createElement("div");
-		header.className = "project-header";
 		const selectBtn = document.createElement("button");
 		selectBtn.type = "button";
 		selectBtn.className = `project-select ${isSelectedProject(project) ? "active" : ""}`;
 		selectBtn.onclick = () => {
 			selectedProjectContext = { hostId: project.hostId, hostname: project.hostname, cwd: project.cwd, hostConnected: project.hostConnected };
-			currentSessionGuid = null;
-			currentSession = createEmptySession(null);
-			send({ type: "attach", sessionGuid: null });
-			renderBrowserList();
-			renderSession({ forceScroll: true });
-			updateHeader();
-			updateControls();
-			if (MOBILE_MEDIA.matches) showNotice(`Selected ${basenamePath(project.cwd)}`, "info");
+			detachSession();
+			closeSidebar();
 		};
-		selectBtn.appendChild(makeTitleLine("project-title", basenamePath(project.cwd), formatProjectUsage(project)));
-		selectBtn.appendChild(makeLine("project-meta", `${project.sessions.length} session${project.sessions.length === 1 ? "" : "s"} • ${canLaunchOnHost(project.hostId) ? "online" : "offline"}${project.hostname ? ` • ${project.hostname}` : ""}`));
-		const projectPathEl = makeLine("project-path", project.cwd);
-		projectPathEl.title = project.cwd;
-		selectBtn.appendChild(projectPathEl);
-		header.appendChild(selectBtn);
-		card.appendChild(header);
-
-		const sessionsEl = document.createElement("div");
-		sessionsEl.className = "project-sessions";
-		for (const session of project.sessions) {
-			const row = document.createElement("button");
-			row.type = "button";
-			row.className = `session-mini ${session.sessionGuid === currentSessionGuid ? "active" : ""}`;
-			row.onclick = () => attachSession(session.sessionGuid, {
-				hostId: session.hostId,
-				hostname: session.hostname,
-				cwd: session.cwd,
-				hostConnected: session.hostConnected,
-				closeSidebar: true,
-			});
-			row.appendChild(makeTitleLine("session-mini-title", getSessionDetailLabel(session) || session.sessionName || session.preview || shortId(session.sessionGuid), formatSessionUsage(session)));
-			const subtitle = `${session.model || "no model"}${session.hostname ? ` • ${session.hostname}` : ""}`;
-			row.appendChild(makeLine("session-mini-subtitle", subtitle));
-			const itemBadges = document.createElement("div");
-			itemBadges.className = "item-badges";
-			for (const badge of buildSessionBadges(session)) itemBadges.appendChild(badge);
-			row.appendChild(itemBadges);
-			sessionsEl.appendChild(row);
-		}
-
-		card.appendChild(sessionsEl);
+		selectBtn.title = project.cwd;
+		selectBtn.append(
+			buildRowLine("row-title", basenamePath(project.cwd), canLaunchOnHost(project.hostId) ? "" : "Offline"),
+			buildRowLine("row-meta", [project.hostname, project.cwd].filter(Boolean).join(" • ")),
+		);
+		card.appendChild(selectBtn);
+		for (const session of project.sessions) card.appendChild(buildSessionRow(session, session.model || "No model"));
 		browserListEl.appendChild(card);
 	}
 }
@@ -934,46 +884,70 @@ function renderEmpty(text) {
 	return empty;
 }
 
-function buildSessionBadges(session) {
-	const badges = [];
-	if (!session.hostConnected && !session.owner) {
-		badges.push(createBadge("offline", "disconnected"));
-	}
-	badges.push(createBadge(session.owner || "inactive", session.owner || "inactive"));
-	if (session.busy) badges.push(createBadge("busy", "busy"));
-	if (session.queuedInputCount > 0) badges.push(createBadge(`${session.queuedInputCount} queued`, "queued"));
-	return badges;
+function buildSessionRow(session, meta) {
+	const row = document.createElement("button");
+	row.type = "button";
+	row.className = `list-item ${session.sessionGuid === currentSessionGuid ? "active" : ""} ${session.owner ? "" : "inactive"}`;
+	if (session.sessionGuid === currentSessionGuid) row.setAttribute("aria-current", "true");
+	const label = getSessionDetailLabel(session) || getProjectLabel(session.cwd) || shortId(session.sessionGuid);
+	row.title = [label, session.cwd, session.model, formatSessionUsage(session), session.owner].filter(Boolean).join("\n");
+	const state = getSessionStateLabel(session);
+	row.append(
+		buildRowLine("row-title", label, formatRelativeTime(session.lastMessageAt)),
+		buildRowLine("row-meta", meta, state, session.busy ? "busy" : ""),
+	);
+	row.onclick = () => attachSession(session.sessionGuid, {
+		hostId: session.hostId,
+		hostname: session.hostname,
+		cwd: session.cwd,
+		hostConnected: session.hostConnected,
+		closeSidebar: true,
+	});
+	return row;
 }
 
-function createBadge(text, kind) {
-	const el = document.createElement("span");
-	el.className = `badge ${kind}`;
-	el.textContent = text;
-	return el;
-}
-
-function makeLine(className, text) {
-	const el = document.createElement("div");
-	el.className = className;
-	el.textContent = text;
-	return el;
-}
-
-function makeTitleLine(className, text, meta = "") {
-	const el = document.createElement("div");
-	el.className = `${className} title-with-meta`;
+function buildRowLine(className, text, aside = "", asideClass = "") {
+	const line = document.createElement("span");
+	line.className = "row-line";
 	const textEl = document.createElement("span");
-	textEl.className = "title-text";
+	textEl.className = className;
 	textEl.textContent = text;
-	el.appendChild(textEl);
-	if (meta) {
-		const metaEl = document.createElement("span");
-		metaEl.className = "title-inline-meta";
-		metaEl.textContent = meta;
-		metaEl.title = meta;
-		el.appendChild(metaEl);
+	line.appendChild(textEl);
+	if (aside) {
+		const asideEl = document.createElement("span");
+		asideEl.className = `row-state ${asideClass}`;
+		asideEl.textContent = aside;
+		line.appendChild(asideEl);
 	}
-	return el;
+	return line;
+}
+
+// Only states worth noticing get a label; an open, idle session is the normal case.
+function getSessionStateLabel(session) {
+	if (session.queuedInputCount > 0) return `${session.queuedInputCount} queued`;
+	if (session.busy) return "Working";
+	if (!session.owner) return session.hostConnected ? "Inactive" : "Offline";
+	return session.owner === "background" ? "Background" : "";
+}
+
+function formatRelativeTime(timestamp) {
+	if (!timestamp) return "";
+	const minutes = Math.floor((Date.now() - timestamp) / 60_000);
+	if (minutes < 1) return "now";
+	if (minutes < 60) return `${minutes}m`;
+	if (minutes < 24 * 60) return `${Math.floor(minutes / 60)}h`;
+	if (minutes < 7 * 24 * 60) return `${Math.floor(minutes / (24 * 60))}d`;
+	return new Date(timestamp).toLocaleDateString([], { day: "numeric", month: "short" });
+}
+
+function detachSession() {
+	currentSessionGuid = null;
+	currentSession = createEmptySession(null);
+	send({ type: "attach", sessionGuid: null });
+	renderBrowserList();
+	renderSession({ forceScroll: true });
+	updateHeader();
+	updateControls();
 }
 
 function attachSession(sessionGuid, context = {}) {
@@ -1063,9 +1037,11 @@ function renderSession({ forceScroll = false, forceHistory = false } = {}) {
 		messagesHistoryEl.replaceChildren();
 		messagesLiveEl.replaceChildren();
 		lastHistoryRenderKey = null;
-		messagesEmptyStateEl.textContent = "Select a session to watch it live, or switch to Projects to start a brand-new background session.";
 		messagesEmptyStateEl.hidden = false;
 		workingPlaceholderRowEl.hidden = true;
+		stickToBottom = true;
+		scrollBottomBtnEl.hidden = true;
+		updateEmptyState();
 		return;
 	}
 
@@ -1128,6 +1104,7 @@ function renderSession({ forceScroll = false, forceHistory = false } = {}) {
 	const isEmpty = messagesHistoryEl.childElementCount === 0 && messagesLiveEl.childElementCount === 0;
 	messagesEmptyStateEl.textContent = "No messages in this session yet. Send a message to start working.";
 	messagesEmptyStateEl.hidden = !isEmpty;
+	emptyActionBtnEl.hidden = true;
 
 	if (isEmpty) return;
 
@@ -1138,11 +1115,17 @@ function renderSession({ forceScroll = false, forceHistory = false } = {}) {
 	});
 }
 
-function renderMessagesEmpty(text) {
-	const empty = document.createElement("div");
-	empty.className = "messages-empty";
-	empty.textContent = text;
-	return empty;
+function updateEmptyState() {
+	if (currentSessionGuid) return;
+	const project = isAuthenticated ? selectedProjectContext : null;
+	emptyActionBtnEl.hidden = isAuthenticated && !project && !MOBILE_MEDIA.matches;
+	emptyActionBtnEl.disabled = !!project && newSessionBtnEl.disabled;
+	emptyActionBtnEl.textContent = !isAuthenticated ? "Sign in" : project ? "New session" : "Browse sessions";
+	messagesEmptyStateEl.textContent = !isAuthenticated
+		? "Sign in with your admin token to see your sessions."
+		: project
+			? `Start a new session in ${basenamePath(project.cwd)}, or open an existing one.`
+			: "Select a session to watch it live, or a project to start a new one.";
 }
 
 function getVisibleHistoryMessages(session, summary) {
@@ -1431,15 +1414,6 @@ function formatSessionUsage(session) {
 	return parts.filter(Boolean).join(", ");
 }
 
-function formatProjectUsage(project) {
-	if (!project?.sessions?.length) return "";
-	for (const session of project.sessions) {
-		const usage = formatSessionUsage(session);
-		if (usage) return usage;
-	}
-	return "";
-}
-
 function buildUsageTitle(session, summary) {
 	const parts = [];
 	if (Number.isFinite(session?.contextTokens) && session.contextTokens > 0) {
@@ -1721,7 +1695,7 @@ function formatToolFooter(tool, isActive = false) {
 }
 
 function createToolFooterElement(tool, options = {}, toolKey = "", expanded = false) {
-	const footerText = formatToolFooter(tool, options.isActive);
+	const footerText = [options.isError && "Failed", formatToolFooter(tool, options.isActive)].filter(Boolean).join(" • ");
 	const canToggle = canToggleToolBody(tool, options.isActive);
 	if (!footerText && !canToggle) return null;
 
@@ -1739,7 +1713,7 @@ function createToolFooterElement(tool, options = {}, toolKey = "", expanded = fa
 		const btn = document.createElement("button");
 		btn.type = "button";
 		btn.className = "tool-toggle subtle";
-		btn.textContent = expanded ? "collapse" : "expand";
+		btn.textContent = expanded ? "Show less" : "Show all";
 		btn.onclick = (event) => {
 			event.preventDefault();
 			event.stopPropagation();
@@ -1882,15 +1856,7 @@ function buildMessageElement(className, text, timestamp, status = "", thinkingTe
 	el.className = `message ${className}`;
 	const compactLiveThinking = collapseLiveTurnDetails && String(className || "").includes("assistant");
 	const displayText = text || (compactLiveThinking && thinkingText ? "Thinking…" : "");
-	if (timestamp || status) {
-		const ts = document.createElement("div");
-		ts.className = "timestamp";
-		const parts = [];
-		if (timestamp) parts.push(new Date(timestamp).toLocaleTimeString());
-		if (status) parts.push(status);
-		ts.textContent = parts.join(" • ");
-		el.appendChild(ts);
-	}
+	let copyBtn = null;
 	if (thinkingText && !compactLiveThinking) {
 		const thinkingEl = document.createElement("details");
 		thinkingEl.className = "thinking-block";
@@ -1940,19 +1906,36 @@ function buildMessageElement(className, text, timestamp, status = "", thinkingTe
 		}
 		el.appendChild(textEl);
 		if (text && el.classList.contains("assistant") && !el.classList.contains("streaming")) {
-			el.appendChild(buildCopyActions(text));
+			copyBtn = buildCopyButton(text);
 		}
 	}
 	row.appendChild(el);
+	// Messages without text are intermediate steps; only their status is worth a line.
+	const time = displayText ? timestamp : null;
+	if (time || status || copyBtn) row.appendChild(buildMessageFooter(time, status, copyBtn));
 	return row;
 }
 
 const COPY_ICON = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.5a1.5 1.5 0 0 0-1.5-1.5H4a1.5 1.5 0 0 0-1.5 1.5V9A1.5 1.5 0 0 0 4 10.5h1.5"/></svg>';
 const CHECK_ICON = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3L13 4.5"/></svg>';
 
-function buildCopyActions(markdown) {
-	const actions = document.createElement("div");
-	actions.className = "message-actions";
+function buildMessageFooter(timestamp, status, copyBtn) {
+	const footer = document.createElement("div");
+	footer.className = `message-footer ${status ? "has-status" : ""}`;
+	if (copyBtn) footer.appendChild(copyBtn);
+	const ts = document.createElement("span");
+	ts.className = "timestamp";
+	const date = timestamp ? new Date(timestamp) : null;
+	if (date) ts.title = date.toLocaleString();
+	ts.textContent = [
+		status && `${status[0].toUpperCase()}${status.slice(1)}`,
+		date?.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+	].filter(Boolean).join(" • ");
+	footer.appendChild(ts);
+	return footer;
+}
+
+function buildCopyButton(markdown) {
 	const button = document.createElement("button");
 	button.type = "button";
 	button.className = "message-copy";
@@ -1968,8 +1951,7 @@ function buildCopyActions(markdown) {
 			button.innerHTML = COPY_ICON;
 		}, 1200);
 	});
-	actions.appendChild(button);
-	return actions;
+	return button;
 }
 
 function collapseThinkingPreview(text) {
@@ -2029,44 +2011,41 @@ function isNearBottom() {
 function scrollMessagesToBottom() {
 	messagesEl.scrollTop = messagesEl.scrollHeight;
 	stickToBottom = true;
+	scrollBottomBtnEl.hidden = true;
 }
 
 function updateHeader() {
+	const summary = currentSessionGuid ? findSessionSummary(currentSessionGuid) : null;
+	const project = currentSessionGuid ? null : selectedProjectContext;
+	sessionWorkingIndicatorEl.hidden = !currentSessionGuid || !isSessionWorking(summary);
+	composerUsageEl.textContent = formatContextUsage(currentSession);
+	composerCostEl.textContent = formatUsd(currentSession.costUsd);
+	composerUsageEl.title = buildUsageTitle(currentSession, summary);
+
 	if (!currentSessionGuid) {
-		if (selectedProjectContext?.cwd) {
-			sessionTitleEl.textContent = basenamePath(selectedProjectContext.cwd);
-			sessionSubtitleEl.textContent = `${canLaunchOnHost(selectedProjectContext.hostId) ? "ready" : "offline"} • ${selectedProjectContext.hostname || "unknown computer"} • ${selectedProjectContext.cwd}`;
-			sessionPathEl.textContent = selectedProjectContext.cwd || "";
-		} else {
-			sessionTitleEl.textContent = "No session selected";
-			sessionSubtitleEl.textContent = currentView === "projects"
-				? "Pick a project, then use + to start a new session."
-				: "Select a session from the sidebar to watch it live.";
-			sessionPathEl.textContent = "";
-		}
-		sessionWorkingIndicatorEl?.classList.remove("visible");
-		return;
+		sessionTitleEl.textContent = project?.cwd ? basenamePath(project.cwd) : "No session selected";
+		sessionSubtitleEl.textContent = project?.cwd
+			? [project.cwd, project.hostname, canLaunchOnHost(project.hostId) ? "" : "offline"].filter(Boolean).join(" • ")
+			: "";
+	} else {
+		const cwd = currentSession.cwd || summary?.cwd || "";
+		const label = currentSession.sessionName || summary?.sessionName || summary?.preview;
+		const owner = currentSession.owner || summary?.owner;
+		sessionTitleEl.textContent = clampText(label || getProjectLabel(cwd) || shortId(currentSessionGuid), 120);
+		sessionSubtitleEl.textContent = [
+			cwd,
+			summary?.hostname || currentSession.hostname,
+			owner === "interactive" ? "" : owner || "inactive",
+		].filter(Boolean).join(" • ");
 	}
+	sessionTitleEl.title = sessionTitleEl.textContent;
+	sessionSubtitleEl.title = sessionSubtitleEl.textContent;
+}
 
-	const summary = findSessionSummary(currentSessionGuid);
-	const hostLabel = summary?.hostname || currentSession.hostname || selectedProjectContext?.hostname || "unknown computer";
-	const owner = currentSession.owner || summary?.owner || "inactive";
-	const queuedCount = currentSession.queuedInputs.length || summary?.queuedInputCount || 0;
-	const queued = queuedCount ? ` • ${queuedCount} queued` : "";
-	const model = currentSession.model || summary?.model || "no model";
-	const hostname = hostLabel;
-	const cwd = currentSession.cwd || summary?.cwd || currentSessionGuid;
-	const sessionLabel = currentSession.sessionName || summary?.sessionName || summary?.preview || shortId(currentSessionGuid);
-	const projectLabel = getProjectLabel(cwd);
-	const title = projectLabel
-		? clampText(sessionLabel && sessionLabel !== projectLabel ? `${projectLabel} — ${sessionLabel}` : projectLabel, 120)
-		: clampText(sessionLabel, 120);
-	const working = isSessionWorking(summary);
-
-	sessionTitleEl.textContent = title;
-	sessionSubtitleEl.textContent = `${owner}${working ? " • working" : ""}${queued} • ${model} • ${hostname} • ${cwd}`;
-	sessionPathEl.textContent = cwd;
-	sessionWorkingIndicatorEl?.classList.remove("visible");
+function formatContextUsage(session) {
+	const percent = formatUsagePercent(session.contextTokens, session.contextWindowTokens);
+	if (percent) return `${percent} of ${formatPiTokenCount(session.contextWindowTokens)}`;
+	return session.contextTokens > 0 ? `${formatPiTokenCount(session.contextTokens)} tokens` : "";
 }
 
 function canLaunchOnHost(hostId) {
@@ -2084,20 +2063,18 @@ function updateControls() {
 	const canCreateNewSession = !!(connected && launchContext && canLaunchOnHost(launchContext.hostId) && launchContext.cwd && launchContext.cwd !== "(unknown project)");
 	const canKillSession = !!(connected && currentSessionGuid && hasOwner);
 	const showAbort = !!(connected && currentSessionGuid && hasOwner && isSessionWorking(summary));
-	const showFab = MOBILE_MEDIA.matches && bodyEl.classList.contains("sidebar-open") && canCreateNewSession;
 
 	sendBtnEl.disabled = !(connected && currentSessionGuid && (hasOwner || canAutoStart));
 	abortBtnEl.disabled = !showAbort;
 	abortBtnEl.hidden = !showAbort;
 	newSessionBtnEl.disabled = !canCreateNewSession;
-	if (newSessionFabEl) newSessionFabEl.disabled = !canCreateNewSession;
 	if (killSessionBtnEl) killSessionBtnEl.disabled = !canKillSession;
-	bodyEl.classList.toggle("show-fab", showFab);
+	updateEmptyState();
 
 	messageInputEl.placeholder = hasOwner
-		? (MOBILE_MEDIA.matches ? "Send message…" : "Send a live message to the active session…")
+		? "Send a message…"
 		: currentSessionGuid && canAutoStart
-			? (MOBILE_MEDIA.matches ? "Resume session…" : "Send a message — toilet-pi will auto-start this session in background…")
+			? (MOBILE_MEDIA.matches ? "Resume session…" : "Send a message to resume this session in the background…")
 			: (MOBILE_MEDIA.matches ? "Select session…" : "Select a session to send a message…");
 }
 
@@ -2377,14 +2354,6 @@ function findSessionSummary(sessionGuid) {
 	return flattenSessions().find((session) => session.sessionGuid === sessionGuid) || null;
 }
 
-function getSessionTitle(session) {
-	const projectLabel = getProjectLabel(session.cwd);
-	const label = session.sessionName || session.preview || shortId(session.sessionGuid);
-	if (!projectLabel) return clampText(label, 120);
-	if (!label || label === projectLabel) return clampText(projectLabel, 120);
-	return clampText(`${projectLabel} — ${label}`, 120);
-}
-
 function getSessionDetailLabel(session) {
 	const detail = session.sessionName || session.preview || "";
 	const projectLabel = getProjectLabel(session.cwd);
@@ -2505,12 +2474,18 @@ function shortId(value) {
 function openSidebar() {
 	if (!MOBILE_MEDIA.matches) return;
 	bodyEl.classList.add("sidebar-open");
-	updateControls();
+	sidebarCloseBtnEl.focus();
 }
 
 function closeSidebar() {
+	const hadFocus = sidebarEl.contains(document.activeElement);
 	bodyEl.classList.remove("sidebar-open");
-	updateControls();
+	if (hadFocus) menuBtnEl.focus();
+}
+
+function updateComposerHeight() {
+	messageInputEl.style.height = "auto";
+	if (messageInputEl.scrollHeight) messageInputEl.style.height = `${messageInputEl.scrollHeight}px`;
 }
 
 function updateViewButtons() {
@@ -2532,18 +2507,15 @@ viewProjectsBtnEl.onclick = () => {
 	updateControls();
 };
 
-menuBtnEl.onclick = () => {
-	openSidebar();
-	updateControls();
+menuBtnEl.onclick = () => openSidebar();
+sidebarCloseBtnEl.onclick = () => closeSidebar();
+sidebarScrimEl.onclick = () => closeSidebar();
+emptyActionBtnEl.onclick = () => {
+	if (!isAuthenticated) openAuthModal();
+	else if (selectedProjectContext) triggerNewSession();
+	else openSidebar();
 };
-sidebarCloseBtnEl.onclick = () => {
-	closeSidebar();
-	updateControls();
-};
-sidebarScrimEl.onclick = () => {
-	closeSidebar();
-	updateControls();
-};
+scrollBottomBtnEl.onclick = () => scrollMessagesToBottom();
 connectionStatusEl.onclick = () => openAuthModal();
 connectionStatusEl.onkeydown = (event) => {
 	if (event.key === "Enter" || event.key === " ") {
@@ -2606,7 +2578,6 @@ function triggerNewSession() {
 }
 
 newSessionBtnEl.onclick = () => triggerNewSession();
-if (newSessionFabEl) newSessionFabEl.onclick = () => triggerNewSession();
 if (killSessionBtnEl) {
 	killSessionBtnEl.onclick = () => {
 		if (!currentSessionGuid) return;
@@ -2626,6 +2597,7 @@ sendBtnEl.onclick = () => {
 		showNotice("Starting background runner and delivering your message…", "info");
 	}
 	messageInputEl.value = "";
+	updateComposerHeight();
 };
 
 abortBtnEl.onclick = () => {
@@ -2644,13 +2616,30 @@ messageInputEl.onkeydown = (event) => {
 	}
 };
 
+messageInputEl.addEventListener("input", updateComposerHeight);
+composerEl.addEventListener("click", (event) => {
+	if (event.target === composerEl) messageInputEl.focus();
+});
+
 messagesEl.addEventListener("scroll", () => {
 	stickToBottom = isNearBottom();
+	scrollBottomBtnEl.hidden = stickToBottom;
 });
+
+// The composer floats over the transcript, so reserve exactly the space it covers.
+if (typeof ResizeObserver === "function") {
+	new ResizeObserver(() => {
+		mainEl.style.setProperty("--dock-height", `${composerDockEl.offsetHeight}px`);
+		if (stickToBottom) scrollMessagesToBottom();
+	}).observe(composerDockEl);
+}
 
 document.addEventListener("click", (event) => {
 	if (headerMenuEl?.open && !headerMenuEl.contains(event.target)) {
 		closeHeaderMenu();
+	}
+	if (modelControlsEl.open && !modelControlsEl.contains(event.target)) {
+		modelControlsEl.open = false;
 	}
 });
 
@@ -2671,11 +2660,24 @@ window.addEventListener("keydown", (event) => {
 		closeHeaderMenu();
 		return;
 	}
+	if (event.key === "Escape" && modelControlsEl.open) {
+		modelControlsEl.open = false;
+		return;
+	}
+	if (event.key === "Escape" && bodyEl.classList.contains("sidebar-open")) {
+		closeSidebar();
+	}
+});
+
+modelControlsEl.addEventListener("toggle", () => {
+	// Opening the picker is the request to see the choices; the button stays for reloading them.
+	const [reloadBtn, modelSelect] = modelPickerRoot.children;
+	if (modelControlsEl.open && !modelSelect.options.length) reloadBtn.click();
 });
 
 window.addEventListener("resize", () => {
-	if (!MOBILE_MEDIA.matches) closeSidebar();
 	updateControls();
+	updateComposerHeight();
 	if (stickToBottom) {
 		requestAnimationFrame(() => scrollMessagesToBottom());
 	}

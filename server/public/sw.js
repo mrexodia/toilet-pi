@@ -1,4 +1,4 @@
-const CACHE_NAME = 'toilet-pi-v12';
+const CACHE_NAME = 'toilet-pi-v13';
 const APP_ASSETS = [
   './',
   './index.html',
@@ -7,6 +7,8 @@ const APP_ASSETS = [
   './model-picker.js',
   './markdown.js',
   './manifest.webmanifest',
+  './fonts/geist-latin-wght-normal.woff2',
+  './fonts/geist-mono-latin-wght-normal.woff2',
   './favicon.svg',
   './favicon.svg?v=4',
   './favicon.ico',
@@ -52,7 +54,8 @@ self.addEventListener('fetch', (event) => {
     url.pathname.endsWith('.webmanifest') ||
     url.pathname.endsWith('.svg') ||
     url.pathname.endsWith('.ico') ||
-    url.pathname.endsWith('.png');
+    url.pathname.endsWith('.png') ||
+    url.pathname.endsWith('.woff2');
 
   if (!isShellRequest) return;
 

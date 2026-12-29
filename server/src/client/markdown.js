@@ -16,6 +16,8 @@ export function renderMarkdown(text) {
 			'table', 'thead', 'tbody', 'tr', 'th', 'td'],
 		ALLOWED_ATTR: ['href', 'title', 'start', 'align'],
 		ALLOWED_URI_REGEXP: /^https?:\/\//i,
+		// Not URLs; without this the pattern above strips them.
+		ADD_URI_SAFE_ATTR: ['start', 'align'],
 		ALLOW_DATA_ATTR: false,
 		ALLOW_ARIA_ATTR: false,
 	});

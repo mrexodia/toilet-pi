@@ -209,6 +209,39 @@ describe('frontend UI & PWA regressions', () => {
     }
   })
 
+  it('summarizes each session in its sidebar row and labels only noteworthy states', () => {
+    const { dom, w } = createUiFixture()
+    try {
+      const row = (sessionGuid, fields) => ({ sessionGuid, cwd: `/work/${sessionGuid}`, sessionName: `Name ${sessionGuid}`, owner: 'interactive', ...fields })
+      w.__test.setup([{ hostId: 'h1', hostname: 'box', connected: true, sessions: [
+        row('idle', { lastMessageAt: Date.now() - 5 * 60_000 }), row('busy', { busy: true }), row('queued', { busy: true, queuedInputCount: 2 }),
+        row('detached', { owner: 'background' }), row('closed', { owner: null }),
+      ] }])
+      w.document.getElementById('view-sessions-btn').click()
+      const rows = Object.fromEntries([...w.document.querySelectorAll('.list-item')].map((el) => [
+        el.querySelector('.row-title').textContent, [...el.querySelectorAll('.row-meta, .row-state')].map((part) => part.textContent)]))
+      expect(rows).toEqual({
+        'Name idle': ['5m', 'idle • box'], 'Name busy': ['busy • box', 'Working'], 'Name queued': ['queued • box', '2 queued'],
+        'Name detached': ['detached • box', 'Background'], 'Name closed': ['closed • box', 'Inactive'],
+      })
+    } finally { dom.window.close() }
+  })
+
+  it('offers a new session in the main area after selecting a project', () => {
+    const { dom, w } = createUiFixture()
+    try {
+      w.__test.setup([{ hostId: 'h1', hostname: 'box', canLaunch: true, sessions: [{ sessionGuid: 's1', cwd: '/repo', owner: 'interactive' }] }])
+      w.document.getElementById('view-projects-btn').click()
+      w.document.querySelector('.project-select').click()
+      expect(w.__sent.at(-1)).toEqual({ type: 'attach', sessionGuid: null })
+      const action = w.document.getElementById('empty-action-btn')
+      expect([action.hidden, action.disabled, action.textContent]).toEqual([false, false, 'New session'])
+      w.prompt = () => '/repo'
+      action.click()
+      expect(w.__sent.at(-1)).toMatchObject({ type: 'control_request', operation: 'new', cwd: '/repo' })
+    } finally { dom.window.close() }
+  })
+
   it('uses compact thinking keys instead of full message text', () => {
     const { dom, w } = createUiFixture()
     try {

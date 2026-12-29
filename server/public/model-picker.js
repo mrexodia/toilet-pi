@@ -11,14 +11,14 @@ export function createModelPicker({ root, send, getSession, notify, label = null
   let pending = null;
   let connected = false;
   const load = document.createElement("button");
-  load.textContent = "Load models";
+  load.textContent = "Reload models";
   load.type = "button";
   const model = document.createElement("select");
   model.setAttribute("aria-label", "Session model");
   const thinking = document.createElement("select");
   thinking.setAttribute("aria-label", "Session thinking level");
   const apply = document.createElement("button");
-  apply.textContent = "Apply to session";
+  apply.textContent = "Apply";
   apply.type = "button";
   const status = document.createElement("span");
   status.setAttribute("role", "status");

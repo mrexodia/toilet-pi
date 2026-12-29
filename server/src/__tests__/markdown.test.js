@@ -66,6 +66,11 @@ describe('assistant Markdown', () => {
 			expect(unsafeLink.hasAttribute('rel')).toBe(false);
 		});
 	}
+	it('keeps table alignment and ordered-list start numbers', () => {
+		const row = renderAssistantStream('| A | B |\n| --- | ---: |\n| x | 1 |\n\n3. third');
+		expect(row.querySelectorAll('td')[1].getAttribute('align')).toBe('right');
+		expect(row.querySelector('ol').getAttribute('start')).toBe('3');
+	});
 	it('only makes full HTTP URLs clickable', () => {
 		const row = renderAssistantStream('[relative](./docs/cli.md) [root](/docs/cli.md) [fragment](#usage) [protocol-relative](//example.com/docs) [http](http://example.com/docs) [https](https://example.com/docs)');
 		const links = Object.fromEntries([...row.querySelectorAll('a')]
