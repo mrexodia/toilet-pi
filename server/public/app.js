@@ -18,6 +18,19 @@ let authEpoch = 0;
 let authRefreshSeq = 0;
 let machineConnectToken = null;
 let isMintingMachineConnectToken = false;
+const SIGNED_IN_KEY = "toilet-pi-signed-in";
+const OUTBOX_PREFIX = "toilet-pi-outbox:";
+const DRAFT_PREFIX = "toilet-pi-draft:";
+const HEARTBEAT_MS = 10_000;
+const CONNECT_TIMEOUT_MS = 10_000;
+const MIN_REPLY_TIMEOUT_MS = 8_000;
+const MAX_REPLY_TIMEOUT_MS = 60_000;
+let replyTimer = null;
+let replyExpectedSince = 0;
+let replyTimeoutMs = MIN_REPLY_TIMEOUT_MS;
+let connectedServerId = null;
+// Sent messages stay here (and in localStorage) until the agent confirms them.
+let outbox = loadOutbox();
 const LAUNCH_REQUEST_TIMEOUT_MS = 65_000;
 const MAX_THINKING_STATE_ENTRIES = 500;
 const MAX_EXPANDED_TOOL_KEYS = 500;
@@ -121,7 +134,10 @@ async function initializeAuth() {
 		if (!success) showNotice("Admin token rejected", "error");
 		return;
 	}
-	await refreshAuthState({ connectWhenAuthenticated: true, suppressNotice: true });
+	// Offline, trust the last known sign-in: connecting retries by itself and the server still decides.
+	isAuthenticated = loadStoredBoolean(SIGNED_IN_KEY);
+	setConnection(false, true);
+	await refreshAuthState({ connectWhenAuthenticated: true, suppressNotice: true, keepCurrentOnError: true });
 }
 
 function loadStoredBoolean(key, fallback = false) {
@@ -140,6 +156,147 @@ function storeBoolean(key, value) {
 	} catch {
 		// Ignore storage errors.
 	}
+}
+
+function readStored(key) {
+	try {
+		return localStorage.getItem(key);
+	} catch {
+		return null;
+	}
+}
+
+function writeStored(key, value) {
+	try {
+		if (value) localStorage.setItem(key, value);
+		else localStorage.removeItem(key);
+	} catch {
+		// Storage can be full or blocked; the in-memory copy still works.
+	}
+}
+
+function storedKeys(prefix) {
+	try {
+		return Object.keys(localStorage).filter((key) => key.startsWith(prefix));
+	} catch {
+		return [];
+	}
+}
+
+function loadOutbox() {
+	const items = [];
+	for (const key of storedKeys(OUTBOX_PREFIX)) {
+		try {
+			const item = JSON.parse(readStored(key));
+			if (item?.inputId && item.sessionGuid && item.text) items.push(item);
+		} catch {
+			// Ignore a damaged entry.
+		}
+	}
+	return items.sort((a, b) => a.timestamp - b.timestamp);
+}
+
+function saveOutboxItem(item) {
+	if (!outbox.includes(item)) outbox.push(item);
+	writeStored(OUTBOX_PREFIX + item.inputId, JSON.stringify(item));
+}
+
+function removeOutboxItem(item) {
+	outbox = outbox.filter((entry) => entry !== item);
+	writeStored(OUTBOX_PREFIX + item.inputId, null);
+}
+
+function clearUnsentText() {
+	for (const key of [...storedKeys(OUTBOX_PREFIX), ...storedKeys(DRAFT_PREFIX)]) writeStored(key, null);
+	outbox = [];
+}
+
+function isOutboxProblem(item) {
+	return ["lost", "failed", "unconfirmed"].includes(item.state);
+}
+
+function refreshOutboxUi() {
+	renderBrowserList();
+	scheduleSessionUiRefresh({ header: false, controls: false });
+}
+
+function transmit(item) {
+	item.state = "sending";
+	item.message = "";
+	item.timestamp = Date.now();
+	item.serverId = connectedServerId;
+	// Store first: the page can be closed at any moment after this.
+	saveOutboxItem(item);
+	if (send({ type: "input", sessionGuid: item.sessionGuid, text: item.text, inputId: item.inputId })) {
+		expectReply();
+		return true;
+	}
+	return false;
+}
+
+function retryOutboxItem(item) {
+	if (ws?.readyState !== WebSocket.OPEN) {
+		showNotice("Not connected yet. Try again in a moment.", "error");
+		return;
+	}
+	// The server never saw a lost message, so keeping its ID guarantees it cannot run twice.
+	// Anything else was already recorded under the old ID and needs a new one to run again.
+	if (item.state !== "lost") {
+		removeOutboxItem(item);
+		item = { ...item, inputId: createId() };
+	}
+	transmit(item);
+	refreshOutboxUi();
+}
+
+function applyReceipt(receipt) {
+	const item = outbox.find((entry) => entry.inputId === receipt?.inputId);
+	if (!item) return;
+	if (receipt.state === "delivered") {
+		removeOutboxItem(item);
+	} else {
+		const hadProblem = isOutboxProblem(item);
+		item.state = receipt.state;
+		item.message = receipt.message || "";
+		saveOutboxItem(item);
+		if (!hadProblem && isOutboxProblem(item) && item.sessionGuid !== currentSessionGuid) {
+			const session = findSessionSummary(item.sessionGuid);
+			showNotice(`Message not confirmed: ${(session && getSessionDetailLabel(session)) || "another session"}`, "error");
+		}
+	}
+	refreshOutboxUi();
+}
+
+function applyInputCheck({ serverId, receipts }) {
+	connectedServerId = serverId;
+	for (const receipt of Array.isArray(receipts) ? receipts : []) {
+		if (receipt.state !== "unknown") {
+			applyReceipt(receipt);
+			continue;
+		}
+		const item = outbox.find((entry) => entry.inputId === receipt.inputId);
+		if (!item || isOutboxProblem(item)) continue;
+		const neverReceived = item.state === "sending" && item.serverId === serverId;
+		applyReceipt({
+			inputId: item.inputId,
+			state: neverReceived ? "lost" : "unconfirmed",
+			message: neverReceived
+				? "The connection dropped before this message was sent."
+				: "The server restarted before this message was confirmed. It may have arrived.",
+		});
+	}
+}
+
+function loadDraft(previousSessionGuid) {
+	const draft = currentSessionGuid ? readStored(DRAFT_PREFIX + currentSessionGuid) : "";
+	// Text typed before any session was open belongs to the first one opened.
+	if (!draft && !previousSessionGuid && currentSessionGuid && messageInputEl.value) saveDraft();
+	else messageInputEl.value = draft || "";
+	updateComposerHeight();
+}
+
+function saveDraft() {
+	if (currentSessionGuid) writeStored(DRAFT_PREFIX + currentSessionGuid, messageInputEl.value);
 }
 
 function updateLiveTurnDetailsToggleUi() {
@@ -187,6 +344,7 @@ function getServiceWorkerPath() {
 
 async function requestJson(path, options = {}) {
 	const response = await fetch(path, {
+		signal: globalThis.AbortSignal?.timeout?.(CONNECT_TIMEOUT_MS),
 		...options,
 		credentials: "same-origin",
 		headers: {
@@ -222,6 +380,7 @@ async function refreshAuthState({ connectWhenAuthenticated = false, suppressNoti
 
 	if (epoch !== authEpoch || seq !== authRefreshSeq) return isAuthenticated;
 	isAuthenticated = nextAuthenticated;
+	storeBoolean(SIGNED_IN_KEY, isAuthenticated);
 
 	if (!isAuthenticated) {
 		machineConnectToken = null;
@@ -248,6 +407,7 @@ async function loginWithAdminToken(token, { showNoticeOnSuccess = true } = {}) {
 		});
 		if (epoch !== authEpoch) return false;
 		isAuthenticated = true;
+		storeBoolean(SIGNED_IN_KEY, true);
 		resetAuthState();
 		setConnection(false, true);
 		connect();
@@ -273,6 +433,8 @@ async function logoutOfServer() {
 	}
 	if (epoch !== authEpoch) return false;
 	isAuthenticated = false;
+	storeBoolean(SIGNED_IN_KEY, false);
+	clearUnsentText();
 	machineConnectToken = null;
 	resetAuthState();
 	setConnection(false, true);
@@ -322,6 +484,7 @@ function resetConnection(reason = "reset") {
 		clearTimeout(reconnectTimer);
 		reconnectTimer = null;
 	}
+	stopExpectingReply();
 	if (!ws) return;
 	const socket = ws;
 	ws = null;
@@ -347,12 +510,17 @@ function connect() {
 	}
 
 	let opened = false;
-	ws = new WebSocket(wsUrl);
+	const socket = new WebSocket(wsUrl);
+	ws = socket;
+	setTimeout(() => {
+		if (ws === socket && socket.readyState === WebSocket.CONNECTING) dropConnection();
+	}, CONNECT_TIMEOUT_MS);
 
 	ws.onopen = () => {
 		opened = true;
 		setConnection(true);
 		send({ type: "hello", role: "web" });
+		send({ type: "input_check", inputIds: outbox.slice(-200).map((item) => item.inputId) });
 		if (currentSessionGuid) {
 			setTimeout(() => send({ type: "attach", sessionGuid: currentSessionGuid }), 50);
 		}
@@ -362,6 +530,7 @@ function connect() {
 		const closeEpoch = authEpoch;
 		console.warn(`toilet-pi WebSocket closed: code=${event.code} reason=${event.reason || "none"}`);
 		ws = null;
+		stopExpectingReply();
 		clearPendingLaunchRequests();
 		setConnection(false);
 		if (!opened) {
@@ -380,6 +549,7 @@ function connect() {
 	};
 
 	ws.onmessage = (event) => {
+		receivedReply();
 		let message;
 		try {
 			message = JSON.parse(event.data);
@@ -388,6 +558,49 @@ function connect() {
 		}
 		handleMessage(message);
 	};
+}
+
+// A frozen connection still reports itself as open, so ask for a reply and give up on it without one.
+function expectReply() {
+	if (replyTimer) return;
+	replyExpectedSince = performance.now();
+	replyTimer = setTimeout(() => {
+		// On a slow link the reply may just be stuck behind a large transcript: wait longer next time.
+		replyTimeoutMs = Math.min(MAX_REPLY_TIMEOUT_MS, replyTimeoutMs * 2);
+		dropConnection();
+	}, replyTimeoutMs);
+}
+
+function receivedReply() {
+	if (!replyTimer) return;
+	const elapsed = performance.now() - replyExpectedSince;
+	replyTimeoutMs = Math.min(MAX_REPLY_TIMEOUT_MS, Math.max(MIN_REPLY_TIMEOUT_MS, elapsed * 2));
+	stopExpectingReply();
+}
+
+function stopExpectingReply() {
+	clearTimeout(replyTimer);
+	replyTimer = null;
+}
+
+function dropConnection() {
+	console.warn("toilet-pi connection is unresponsive; reconnecting");
+	resetConnection("unresponsive");
+	clearPendingLaunchRequests();
+	setConnection(false);
+	scheduleReconnect();
+}
+
+function checkConnection() {
+	if (!isAuthenticated || document.hidden) return;
+	if (ws?.readyState === WebSocket.OPEN) {
+		send({ type: "ping" });
+		expectReply();
+	} else if (!ws) {
+		clearTimeout(reconnectTimer);
+		reconnectTimer = null;
+		connect();
+	}
 }
 
 function scheduleReconnect() {
@@ -517,6 +730,14 @@ function handleMessage(message) {
 			break;
 		}
 
+		case "input_receipt":
+			applyReceipt(message.receipt);
+			break;
+
+		case "input_check_result":
+			applyInputCheck(message);
+			break;
+
 		case "notice":
 			showNotice(message.message || "Notice", message.level || "info");
 			break;
@@ -538,6 +759,7 @@ function setConnection(connected, suppressNotice = false) {
 			? "Connected. Click to manage your admin session."
 			: "Disconnected. Click to manage your admin session."
 		: "Unauthenticated. Click to sign in with your admin token.";
+	if (outbox.length) scheduleSessionUiRefresh({ header: false, controls: false });
 	updateSidebarSummary();
 	updateAuthConnectionState();
 	renderInstallation();
@@ -737,6 +959,7 @@ function closeAuthModal() {
 function resetAuthState() {
 	hosts = [];
 	currentSessionGuid = null;
+	loadDraft(null);
 	currentSession = createEmptySession(null);
 	selectedProjectContext = null;
 	clearPendingLaunchRequests();
@@ -924,6 +1147,8 @@ function buildRowLine(className, text, aside = "", asideClass = "") {
 
 // Only states worth noticing get a label; an open, idle session is the normal case.
 function getSessionStateLabel(session) {
+	const problems = outbox.filter((item) => item.sessionGuid === session.sessionGuid && isOutboxProblem(item));
+	if (problems.length) return problems.some((item) => item.state !== "unconfirmed") ? "Not delivered" : "Unconfirmed";
 	if (session.queuedInputCount > 0) return `${session.queuedInputCount} queued`;
 	if (session.busy) return "Working";
 	if (!session.owner) return session.hostConnected ? "Inactive" : "Offline";
@@ -942,6 +1167,7 @@ function formatRelativeTime(timestamp) {
 
 function detachSession() {
 	currentSessionGuid = null;
+	loadDraft(null);
 	currentSession = createEmptySession(null);
 	send({ type: "attach", sessionGuid: null });
 	renderBrowserList();
@@ -951,7 +1177,9 @@ function detachSession() {
 }
 
 function attachSession(sessionGuid, context = {}) {
+	const previousSessionGuid = currentSessionGuid;
 	currentSessionGuid = sessionGuid;
+	loadDraft(previousSessionGuid);
 	historyRenderLimit = HISTORY_RENDER_CHUNK;
 	lastHistoryRenderKey = null;
 	selectedProjectContext = context.hostId && context.cwd
@@ -1094,6 +1322,10 @@ function renderSession({ forceScroll = false, forceHistory = false } = {}) {
 	for (const queuedInput of currentSession.queuedInputs) {
 		liveFragments.push(renderQueuedInput(queuedInput));
 	}
+	for (const item of outbox) {
+		const shownAsQueued = currentSession.queuedInputs.some((entry) => entry.inputId === item.inputId);
+		if (item.sessionGuid === currentSessionGuid && !shownAsQueued) liveFragments.push(renderOutboxItem(item));
+	}
 
 	messagesLiveEl.replaceChildren(...liveFragments);
 
@@ -1117,6 +1349,11 @@ function renderSession({ forceScroll = false, forceHistory = false } = {}) {
 
 function updateEmptyState() {
 	if (currentSessionGuid) return;
+	if (isAuthenticated && !hosts.length && ws?.readyState !== WebSocket.OPEN) {
+		emptyActionBtnEl.hidden = true;
+		messagesEmptyStateEl.textContent = "Connecting to your server…";
+		return;
+	}
 	const project = isAuthenticated ? selectedProjectContext : null;
 	emptyActionBtnEl.hidden = isAuthenticated && !project && !MOBILE_MEDIA.matches;
 	emptyActionBtnEl.disabled = !!project && newSessionBtnEl.disabled;
@@ -1270,6 +1507,34 @@ function renderQueuedInput(queuedInput) {
 		queuedInput?.timestamp || null,
 		isLocalTuiPlaceholder ? "local queue" : "queued",
 	);
+}
+
+function renderOutboxItem(item) {
+	const problem = isOutboxProblem(item);
+	const status = problem
+		? item.state === "unconfirmed" ? "not confirmed" : "not delivered"
+		: ws?.readyState !== WebSocket.OPEN ? "waiting for connection…"
+			: item.state === "accepted" ? "waiting for the agent…" : "sending…";
+	const row = buildMessageElement(`user ${problem ? "undelivered" : "queued"}`, item.text, item.timestamp, status);
+	if (!problem) return row;
+	const actions = document.createElement("div");
+	actions.className = "delivery-problem";
+	const reason = document.createElement("span");
+	reason.textContent = item.message || "This message was not delivered.";
+	const retry = document.createElement("button");
+	retry.type = "button";
+	retry.textContent = item.state === "unconfirmed" ? "Send again" : "Retry";
+	retry.onclick = () => retryOutboxItem(item);
+	const discard = document.createElement("button");
+	discard.type = "button";
+	discard.textContent = "Discard";
+	discard.onclick = () => {
+		removeOutboxItem(item);
+		refreshOutboxUi();
+	};
+	actions.append(reason, retry, discard);
+	row.appendChild(actions);
+	return row;
 }
 
 function shouldRenderWorkingPlaceholder(summary) {
@@ -2589,14 +2854,17 @@ sendBtnEl.onclick = () => {
 	const text = messageInputEl.value.trim();
 	if (!text || !currentSessionGuid) return;
 	closeHeaderMenu();
-	const sent = send({ type: "input", sessionGuid: currentSessionGuid, text });
-	if (!sent) return;
+	// Not connected: leave the text in the box, where it is saved as a draft.
+	if (ws?.readyState !== WebSocket.OPEN) return;
+	transmit({ inputId: createId(), sessionGuid: currentSessionGuid, text });
+	refreshOutboxUi();
 	stickToBottom = true;
 	requestAnimationFrame(() => scrollMessagesToBottom());
 	if (!(currentSession.owner || findSessionSummary(currentSessionGuid)?.owner)) {
 		showNotice("Starting background runner and delivering your message…", "info");
 	}
 	messageInputEl.value = "";
+	saveDraft();
 	updateComposerHeight();
 };
 
@@ -2616,7 +2884,25 @@ messageInputEl.onkeydown = (event) => {
 	}
 };
 
-messageInputEl.addEventListener("input", updateComposerHeight);
+messageInputEl.addEventListener("input", () => {
+	saveDraft();
+	updateComposerHeight();
+});
+setInterval(checkConnection, HEARTBEAT_MS);
+document.addEventListener("visibilitychange", () => {
+	if (document.hidden) stopExpectingReply();
+	else checkConnection();
+});
+window.addEventListener("online", () => {
+	if (isAuthenticated) checkConnection();
+	else void refreshAuthState({ connectWhenAuthenticated: true, suppressNotice: true, keepCurrentOnError: true });
+});
+// Another tab confirmed, retried or discarded a message.
+window.addEventListener("storage", (event) => {
+	if (!event.key?.startsWith(OUTBOX_PREFIX)) return;
+	outbox = loadOutbox();
+	refreshOutboxUi();
+});
 composerEl.addEventListener("click", (event) => {
 	if (event.target === composerEl) messageInputEl.focus();
 });

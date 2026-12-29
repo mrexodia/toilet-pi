@@ -359,6 +359,26 @@ export interface InputMessage {
   type: 'input'
   sessionGuid?: string
   text?: string
+  /** Chosen by the browser so a retry is recognised and its delivery can be followed. */
+  inputId?: string
+}
+
+/** Application-level: browsers cannot send WebSocket pings or notice a frozen socket themselves. */
+export interface PingMessage {
+  type: 'ping'
+}
+
+export interface InputCheckMessage {
+  type: 'input_check'
+  inputIds: string[]
+}
+
+/** 'unknown' means this server never received the input (or restarted since; compare serverId). */
+export interface InputReceipt {
+  inputId: string
+  sessionGuid: string | null
+  state: 'accepted' | 'delivered' | 'failed' | 'unconfirmed' | 'unknown'
+  message?: string
 }
 
 export interface HostSessionsMessage {
@@ -424,6 +444,8 @@ export type ClientMessage =
   | HelloMessage
   | AttachMessage
   | InputMessage
+  | PingMessage
+  | InputCheckMessage
   | HostSessionsMessage
   | SessionSnapshotDataEnvelope
   | SessionSnapshotErrorMessage
@@ -516,6 +538,9 @@ export type ServerMessage =
   | SessionSnapshotMessage
   | SessionMetaMessage
   | InputCommandMessage
+  | { type: 'pong' }
+  | { type: 'input_receipt'; receipt: InputReceipt }
+  | { type: 'input_check_result'; serverId: string; receipts: InputReceipt[] }
   | AbortAndReleaseMessage
   | ReadSessionSnapshotMessage
   | StartBackgroundSessionCommandMessage
@@ -526,6 +551,8 @@ const MAX_CAPABILITIES = 64
 const MAX_CAPABILITY_LENGTH = 128
 const MAX_MODELS = 2000
 const MAX_LEGACY_INPUT_BYTES = 512 * 1024
+const MAX_CHECKED_INPUTS = 200
+const INPUT_ID_PATTERN = /^[a-zA-Z0-9_-]{16,128}$/
 const textEncoder = new TextEncoder()
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -730,7 +757,7 @@ export function parseClientMessage(raw: unknown): ClientMessage {
         (op === 'new' ? isBoundedId(raw.hostId) && isNonEmptyString(raw.cwd) && raw.cwd.length <= 4096 && !raw.cwd.includes('\0') : isBoundedId(raw.sessionGuid)) &&
         (op !== 'send' || (isNonEmptyString(raw.text) && textEncoder.encode(raw.text).length <= 50 * 1024 &&
           ['prompt', 'steer', 'followUp'].includes(String(raw.mode)))) &&
-        (!['send', 'get_input'].includes(String(op)) || (isNonEmptyString(raw.inputId) && /^[a-zA-Z0-9_-]{16,128}$/.test(raw.inputId))) &&
+        (!['send', 'get_input'].includes(String(op)) || (isNonEmptyString(raw.inputId) && INPUT_ID_PATTERN.test(raw.inputId))) &&
         (raw.runtime === undefined || raw.runtime === 'pi' || raw.runtime === 'omp') &&
         (raw.launcherSessionGuid === undefined || (isNonEmptyString(raw.launcherSessionGuid) && raw.launcherSessionGuid.length <= 128)) &&
         isOptionalBoolean(raw.requireSettled) &&
@@ -817,9 +844,16 @@ export function parseClientMessage(raw: unknown): ClientMessage {
         ? parsedMessage(raw)
         : invalidClientMessage(raw, messageType, 'attach.sessionGuid must be a string or null')
     case 'input':
-      return isBoundedId(raw.sessionGuid) && typeof raw.text === 'string' && textEncoder.encode(raw.text).length <= MAX_LEGACY_INPUT_BYTES
+      return isBoundedId(raw.sessionGuid) && typeof raw.text === 'string' && textEncoder.encode(raw.text).length <= MAX_LEGACY_INPUT_BYTES &&
+        (raw.inputId === undefined || (typeof raw.inputId === 'string' && INPUT_ID_PATTERN.test(raw.inputId)))
         ? parsedMessage(raw)
         : invalidClientMessage(raw, messageType, 'input requires string sessionGuid and text fields')
+    case 'ping':
+      return parsedMessage(raw)
+    case 'input_check':
+      return Array.isArray(raw.inputIds) && raw.inputIds.length <= MAX_CHECKED_INPUTS && raw.inputIds.every(id => typeof id === 'string' && INPUT_ID_PATTERN.test(id))
+        ? parsedMessage(raw)
+        : invalidClientMessage(raw, messageType, 'input_check requires a bounded list of input IDs')
     case 'host_sessions':
       return isBoundedId(raw.hostId) &&
         (raw.sessions === undefined ||

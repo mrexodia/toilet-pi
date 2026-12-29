@@ -45,6 +45,8 @@ export interface NodeServerOptions {
   trustProxy?: boolean
   maxSessionHistoryBytes?: number
   maxTotalInactiveHistoryBytes?: number
+  /** Agent connections silent for two of these intervals are closed; browsers get six. */
+  heartbeatMs?: number
   log?: (message: string) => void
 }
 
@@ -263,11 +265,31 @@ export function createNodeServer(options: NodeServerOptions): NodeServerInstance
     const auth = connectionAuth.get(ws) || null
     core.onConnect(connId, remote, auth)
 
+    // Without this, writes to a frozen peer appear to succeed until TCP gives up, many minutes later.
+    // Count any received bytes: a pong can wait behind a large transcript on a slow link. Browsers get longer
+    // because their pong waits behind transcripts we send them, and they detect a frozen connection themselves.
+    const maxMissed = auth?.kind === 'machine' ? 2 : 6
+    let missed = 0
+    let bytesRead = req.socket.bytesRead
+    const heartbeat = setInterval(() => {
+      if (req.socket.bytesRead !== bytesRead) missed = 0
+      bytesRead = req.socket.bytesRead
+      if (missed >= maxMissed) {
+        log(`heartbeat timed out: ${connId}`)
+        ws.terminate()
+        return
+      }
+      missed += 1
+      if (ws.readyState === ws.OPEN) ws.ping()
+    }, options.heartbeatMs ?? 10_000)
+    heartbeat.unref()
+
     ws.on('message', (data) => {
       messages.enqueue(connId, data.toString())
     })
 
     ws.on('close', (code, reason) => {
+      clearInterval(heartbeat)
       messages.clear(connId)
       core.onClose(connId)
       transport.unregister(connId)

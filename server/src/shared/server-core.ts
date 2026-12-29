@@ -1,5 +1,6 @@
 import { permits, type ConnectionAuth, type OrchestratorScope } from './auth.js'
 import { createControlRouter } from './control-router.js'
+import { createInputReceipts } from './input-receipts.js'
 import {
   parseClientMessage,
   type ClientMessage,
@@ -104,6 +105,14 @@ export function createServerCore(
       if ((session?.queuedInputs.length || 0) !== queuedBefore) broadcastOverview()
     },
   })
+
+  const receipts = createInputReceipts((receipt) => {
+    for (const connId of webClients.keys()) {
+      if (authContexts.get(connId)?.kind === 'admin') send(connId, { type: 'input_receipt', receipt })
+    }
+  })
+  // Lets a browser tell "never received" apart from "this server restarted and forgot".
+  let serverId = ''
 
   // Keep catalogue/history/resume on the supervisor. New sessions can also be launched by an active runner,
   // authenticated to the same machine, without discovering or publishing any inactive projects.
@@ -449,6 +458,10 @@ export function createServerCore(
   }
 
   async function handleWebMessage(connId: string, message: ClientMessage): Promise<void> {
+    if (message.type === 'ping') {
+      send(connId, { type: 'pong' })
+      return
+    }
     const auth = authContexts.get(connId)
     if (auth?.kind === 'orchestrator') {
       const sessionGuid = 'sessionGuid' in message ? message.sessionGuid : null
@@ -491,24 +504,42 @@ export function createServerCore(
       return
     }
 
+    if (message.type === 'input_check') {
+      serverId ||= createId()
+      send(connId, {
+        type: 'input_check_result',
+        serverId,
+        receipts: message.inputIds.map(inputId => receipts.get(inputId) || { inputId, sessionGuid: null, state: 'unknown' }),
+      })
+      return
+    }
+
     if (message.type === 'input') {
       const text = String(message.text || '').trim()
       if (!message.sessionGuid || !text) return
+      const sessionGuid = message.sessionGuid
+      // The browser retried because it never saw the first receipt. Never run the message twice.
+      const known = message.inputId ? receipts.get(message.inputId) : null
+      if (known) {
+        send(connId, { type: 'input_receipt', receipt: known })
+        return
+      }
+      const reject = (reason: string) => {
+        if (message.inputId) send(connId, { type: 'input_receipt', receipt: { inputId: message.inputId, sessionGuid, state: 'failed', message: reason } })
+        else send(connId, { type: 'error', message: reason })
+      }
 
       const session = getKnownSession(message.sessionGuid)
       if (!session) {
-        send(connId, {
-          type: 'error',
-          message: `Unknown session ${message.sessionGuid}`,
-        })
+        reject(`Unknown session ${message.sessionGuid}`)
         return
       }
 
       if (isConfiguring(session.sessionGuid)) {
-        send(connId, { type: 'error', message: 'Session is being configured; retry input after configuration completes' })
+        reject('Session is being configured; retry input after configuration completes')
         return
       }
-      const inputId = createId()
+      const inputId = message.inputId || createId()
       const target = getOwnerConnection(session)
       const shouldQueueVisibly = !target || session.busy
 
@@ -521,13 +552,12 @@ export function createServerCore(
       }
 
       if (target) {
-        const sent = send(target, { type: 'input', text, inputId })
+        receipts.accept(inputId, session.sessionGuid, text)
+        const sent = sendInput(session, target, { inputId, text })
         if (!sent) {
           if (shouldQueueVisibly) removeQueuedInput(session, inputId)
-          send(connId, {
-            type: 'error',
-            message: 'Failed to deliver input to active runner',
-          })
+          receipts.settle(inputId, 'failed', 'Failed to deliver input to active runner')
+          if (!message.inputId) reject('Failed to deliver input to active runner')
         }
         return
       }
@@ -537,12 +567,10 @@ export function createServerCore(
       if (!started) {
         session.pendingInputs.pop()
         if (shouldQueueVisibly) removeQueuedInput(session, inputId)
-        send(connId, {
-          type: 'error',
-          message: 'This session cannot be started in background right now',
-        })
+        reject('This session cannot be started in background right now')
         return
       }
+      receipts.accept(inputId, session.sessionGuid, text)
 
       send(connId, {
         type: 'notice',
@@ -683,6 +711,7 @@ export function createServerCore(
     if (getOwnerConnection(session) !== connId) return
     if (message.sessionGuid && message.sessionGuid !== client.sessionGuid) return
 
+    receipts.runnerEvent(message.event)
     if (message.event?.type === 'input_status') {
       if (message.event.input.sessionGuid === session.sessionGuid) control.event(connId, message.event.input)
       return
@@ -758,6 +787,7 @@ export function createServerCore(
         log(`trimmed ${limited.dropped} history entries for ${session.sessionGuid}`)
       }
       reconcileQueuedInputsFromHistory(session, message.history!)
+      receipts.reconcile(session.sessionGuid, message.history!)
     }
     session.streamingText =
       typeof message.streamingText === 'string' ? message.streamingText : null
@@ -1032,8 +1062,11 @@ export function createServerCore(
       return
     }
 
+    const unconfirmed = receipts.runnerClosed(connId)
     const session = sessions.get(client.sessionGuid)
     if (!session) return
+    // Otherwise a lost message would look queued, and block model changes, indefinitely.
+    for (const inputId of unconfirmed) removeQueuedInput(session, inputId)
     const pendingHello = pendingInteractiveHellos.get(session.sessionGuid)
     if (pendingHello?.connId === connId) {
       pendingInteractiveHellos.delete(session.sessionGuid)
@@ -1325,6 +1358,7 @@ export function createServerCore(
     session.preview = getSessionPreview({ history: session.history }) || session.preview
     session.lastMessageAt = Math.max(session.lastMessageAt, newestMessageTimestamp(loadedHistory))
     session.updatedAt = Math.max(session.updatedAt || 0, snapshot.updatedAt || 0, Date.now())
+    receipts.reconcile(sessionGuid, loadedHistory)
     enforceInactiveHistoryBudget()
 
     sendToAttached(sessionGuid, {
@@ -1509,7 +1543,14 @@ export function createServerCore(
     session.pendingInputs = []
     for (const inputId of pendingIds) {
       removeQueuedInput(session, inputId)
+      receipts.settle(inputId, 'failed', 'The agent did not start, so this message was not delivered.')
     }
+  }
+
+  function sendInput(session: SessionState, target: string, input: PendingInput): boolean {
+    // Record first: a failing write closes the runner, which must find this input waiting on it.
+    receipts.sent(input.inputId, target, session.lastMessageAt)
+    return send(target, { type: 'input', text: input.text, inputId: input.inputId })
   }
 
   function deliverPendingInputs(session: SessionState): void {
@@ -1518,8 +1559,9 @@ export function createServerCore(
     while (session.pendingInputs.length > 0) {
       const input = session.pendingInputs.shift()
       if (!input?.text) continue
-      if (!send(target, { type: 'input', text: input.text, inputId: input.inputId })) {
+      if (!sendInput(session, target, input)) {
         removeQueuedInput(session, input.inputId)
+        receipts.settle(input.inputId, 'failed', 'Failed to deliver input to active runner')
         clearPendingInputs(session)
         return
       }
