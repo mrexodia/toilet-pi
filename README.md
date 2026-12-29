@@ -1,10 +1,12 @@
 # Toilet-Pi
 
-<img width="3024" height="1562" alt="image" src="https://github.com/user-attachments/assets/f70a7b2d-83ce-4813-905d-58bc3fd37886" />
+![Toilet-Pi on a desktop: the session list next to a live transcript with a diff and test results](docs/images/desktop.png)
 
 Control your [pi](https://github.com/earendil-works/pi), OMP, OpenCode, Claude Code, and Optchat sessions across all your machines from one mobile-friendly web UI or CLI.
 
 Watch active work live, send prompts, answer permission prompts, switch models and thinking levels, abort runs, resume inactive sessions in the background, or start new sessions in existing project folders, without moving session files or model credentials off your computers.
+
+![Toilet-Pi on a phone: the session list, a report, and the model picker](docs/images/phone.png)
 
 ## How it works
 

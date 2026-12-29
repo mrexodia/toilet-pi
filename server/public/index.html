@@ -205,6 +205,8 @@
 			border-bottom: 1px solid var(--border);
 		}
 
+		/* The picker opens over the spot where the scroll button floats. */
+		body:has(#model-controls[open]) #scroll-bottom-btn { display: none; }
 		/* An open menu belongs above any notice. */
 		.main-header:has(.header-menu[open]) { position: relative; z-index: 61; }
 		.header-copy { flex: 1 1 auto; min-width: 0; }
