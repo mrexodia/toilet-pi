@@ -106,6 +106,8 @@ export interface SessionState {
   busy: boolean
   history: SanitizedMessage[]
   historyBytes: number
+  /** Older messages were cut to stay within a size limit. */
+  historyTrimmed: boolean
   streamingText: string | null
   streamingThinkingText: string | null
   activeTools: Map<string, ActiveTool>

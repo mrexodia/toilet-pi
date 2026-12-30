@@ -43,6 +43,9 @@ interface EnsureBackgroundOptions {
 
 const DEFAULT_MAX_SESSION_HISTORY_BYTES = 4 * 1024 * 1024
 const DEFAULT_MAX_TOTAL_INACTIVE_HISTORY_BYTES = 32 * 1024 * 1024
+// Runners cut their history to this size without saying so. Cutting happens at whole messages, so allow for one.
+const RUNNER_HISTORY_BYTES = 4 * 1024 * 1024
+const RUNNER_HISTORY_MARGIN_BYTES = 128 * 1024
 const MAX_HOST_CATALOG_SESSIONS = 1000
 
 export function createServerCore(
@@ -450,7 +453,7 @@ export function createServerCore(
       if (session.hostId === hostId) session.hostname = hostname
     }
     broadcastOverview()
-    broadcastNotice({
+    notifyHostViewers(hostId, {
       type: 'notice',
       level: 'info',
       message: `Host connected: ${message.hostname || hostId}`,
@@ -646,11 +649,14 @@ export function createServerCore(
       }
 
       broadcastOverview()
-      broadcastNotice({
+      const notice: NoticeMessage = {
         type: 'notice',
         level: message.status === 'error' ? 'error' : 'info',
         message: formatRunnerStatus(message),
-      })
+      }
+      // Without a session there is no viewer to pick, so a failed launch still has to reach everyone.
+      if (message.sessionGuid) sendToAttached(message.sessionGuid, notice)
+      else broadcastNotice(notice)
     }
   }
 
@@ -781,6 +787,7 @@ export function createServerCore(
     const hasHistory = Array.isArray(message.history)
     if (hasHistory) {
       const limited = limitHistoryByBytes(message.history!, maxSessionHistoryBytes)
+      session.historyTrimmed = wasTrimmed(limited)
       session.history = limited.history
       session.historyBytes = limited.bytes
       if (limited.dropped > 0) {
@@ -1043,6 +1050,12 @@ export function createServerCore(
     if (client.role === 'host-supervisor') {
       const host = hosts.get(client.hostId)
       if (host?.conn !== connId) return
+      // Before pruning, while viewers' sessions can still be matched to this host.
+      notifyHostViewers(client.hostId, {
+        type: 'notice',
+        level: 'info',
+        message: `Host disconnected: ${host.hostname || client.hostId}`,
+      })
       hosts.delete(client.hostId)
       hostCatalogs.delete(client.hostId)
       for (const session of sessions.values()) {
@@ -1054,11 +1067,6 @@ export function createServerCore(
       }
       pruneInactiveSessionsForHost(client.hostId)
       broadcastOverview()
-      broadcastNotice({
-        type: 'notice',
-        level: 'error',
-        message: `Host disconnected: ${host.hostname || client.hostId}`,
-      })
       return
     }
 
@@ -1121,13 +1129,14 @@ export function createServerCore(
       }
     }
 
-    const roleLabel = client.role === 'interactive' ? 'Interactive session' : 'Background runner'
-    const level = previousOwner === client.role ? 'error' : 'info'
-    broadcastNotice({
-      type: 'notice',
-      level,
-      message: `${roleLabel} disconnected: ${formatSessionLabel(session)}`,
-    })
+    // Usually someone simply closed the session, so this is no error, and only matters to its viewers.
+    if (wasActiveOwner && !session.owner) {
+      sendToAttached(session.sessionGuid, {
+        type: 'notice',
+        level: 'info',
+        message: `Session closed: ${formatSessionLabel(session)}`,
+      })
+    }
   }
 
   function getKnownSession(sessionGuid: string | null | undefined): SessionState | null {
@@ -1183,6 +1192,7 @@ export function createServerCore(
       busy: false,
       history: [],
       historyBytes: 0,
+      historyTrimmed: false,
       streamingText: null,
       streamingThinkingText: null,
       activeTools: new Map<string, ActiveTool>(),
@@ -1234,6 +1244,7 @@ export function createServerCore(
       costUsd: session.costUsd,
       busy: session.busy,
       history: session.history,
+      ...(session.historyTrimmed ? { historyTrimmed: true } : {}),
       ...(session.configuration ? { configuration: session.configuration } : {}),
       streamingText: session.streamingText,
       streamingThinkingText: session.streamingThinkingText,
@@ -1348,6 +1359,7 @@ export function createServerCore(
     const loadedHistory = Array.isArray(snapshot.history) ? snapshot.history : []
     if (session.history.length === 0 || loadedHistory.length > session.history.length) {
       const limited = limitHistoryByBytes(loadedHistory, maxSessionHistoryBytes)
+      session.historyTrimmed = wasTrimmed(limited)
       session.history = limited.history
       session.historyBytes = limited.bytes
       if (limited.dropped > 0) {
@@ -1372,6 +1384,13 @@ export function createServerCore(
   function sendToAttached(sessionGuid: string | null, payload: ServerMessage): void {
     for (const [connId, state] of webClients) {
       if (state.attachedSessionGuid === sessionGuid) send(connId, payload)
+    }
+  }
+
+  /** Notices are toasts: show them only where they matter. The sidebar shows every state change anyway. */
+  function notifyHostViewers(hostId: string, payload: NoticeMessage): void {
+    for (const [connId, state] of webClients) {
+      if (state.attachedSessionGuid && getKnownSession(state.attachedSessionGuid)?.hostId === hostId) send(connId, payload)
     }
   }
 
@@ -1591,7 +1610,7 @@ export function createServerCore(
       createNew: false,
     })
 
-    broadcastNotice({
+    sendToAttached(session.sessionGuid, {
       type: 'notice',
       level: 'info',
       message: `Starting background runner for ${formatSessionLabel(session)}`,
@@ -1828,6 +1847,10 @@ function limitHistoryByBytes(
   }
 }
 
+function wasTrimmed(limited: { bytes: number; dropped: number }): boolean {
+  return limited.dropped > 0 || limited.bytes >= RUNNER_HISTORY_BYTES - RUNNER_HISTORY_MARGIN_BYTES
+}
+
 function trimSessionHistory(session: SessionState, maxBytes: number): void {
   while (session.history.length > 0 && session.historyBytes > maxBytes) {
     if (session.history.length === 1) {
@@ -1839,6 +1862,7 @@ function trimSessionHistory(session: SessionState, maxBytes: number): void {
       }
     }
     const removed = session.history.shift()
+    session.historyTrimmed = true
     session.historyBytes = Math.max(0, session.historyBytes - serializedByteLength(removed))
   }
 }

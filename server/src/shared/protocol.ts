@@ -152,6 +152,7 @@ export interface SessionSnapshot {
   costUsd: number | null
   busy: boolean
   history: SanitizedMessage[]
+  historyTrimmed?: boolean
   streamingText: string | null
   streamingThinkingText: string | null
   activeTools: ActiveToolSnapshot[]

@@ -1301,6 +1301,7 @@ function renderSession({ forceScroll = false, forceHistory = false } = {}) {
 		messagesHistoryEl.replaceChildren();
 		const { fragments: historyFragments, hiddenCount, totalCount } = renderHistoryFragments(currentSession, summary);
 		if (hiddenCount > 0) messagesHistoryEl.appendChild(renderHistoryLoadMore(hiddenCount, totalCount));
+		else if (currentSession.historyTrimmed && totalCount > 0) messagesHistoryEl.appendChild(renderHistoryTrimmedNote());
 		for (const fragment of historyFragments) {
 			messagesHistoryEl.appendChild(fragment);
 		}
@@ -1387,11 +1388,19 @@ function getRenderedHistoryWindow(session, summary) {
 	};
 }
 
+function renderHistoryTrimmedNote() {
+	const row = document.createElement("div");
+	row.className = "message-row system history-trimmed";
+	row.textContent = "Earlier messages may be missing here: this session reached the size limit.";
+	return row;
+}
+
 function renderHistoryLoadMore(hiddenCount, totalCount) {
 	const row = document.createElement("div");
 	row.className = "message-row system";
 	const button = document.createElement("button");
-	button.className = "subtle";
+	button.type = "button";
+	button.className = "load-older";
 	button.textContent = `Load ${Math.min(HISTORY_RENDER_CHUNK, hiddenCount)} older messages (${hiddenCount} hidden of ${totalCount})`;
 	button.onclick = () => {
 		historyRenderLimit += HISTORY_RENDER_CHUNK;
@@ -2607,6 +2616,7 @@ function normalizeSession(session) {
 			: null,
 		busy: !!session?.busy,
 		history: Array.isArray(session?.history) ? session.history : [],
+		historyTrimmed: !!session?.historyTrimmed,
 		streamingText: typeof session?.streamingText === "string" ? session.streamingText : null,
 		streamingThinkingText: typeof session?.streamingThinkingText === "string" ? session.streamingThinkingText : null,
 		activeTools: Array.isArray(session?.activeTools) ? session.activeTools : [],

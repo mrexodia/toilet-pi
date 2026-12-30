@@ -9,7 +9,7 @@ import { createNodeServer } from '../node/server.ts'
 const SESSION = 'session-1'
 const ID = 'input-0123456789abcdef'
 
-async function createHub({ history = [], busy = false } = {}) {
+async function createHub({ history = [], busy = false, maxSessionHistoryBytes } = {}) {
   const inboxes = new Map()
   const open = new Set()
   const core = createServerCore({
@@ -20,7 +20,7 @@ async function createHub({ history = [], busy = false } = {}) {
       inboxes.get(id).push(JSON.parse(JSON.stringify(payload)))
       return true
     },
-  }, { setTimeout: () => 0, clearTimeout() {} }, { serverToken: 't', publicUrl: 'http://x', publicServerUrl: 'ws://x/ws', wsPath: '/ws', log() {} })
+  }, { setTimeout: () => 0, clearTimeout() {} }, { serverToken: 't', publicUrl: 'http://x', publicServerUrl: 'ws://x/ws', wsPath: '/ws', maxSessionHistoryBytes, log() {} })
   const hub = {
     core,
     send: (id, payload) => core.onMessage(id, JSON.stringify(payload)),
@@ -33,6 +33,7 @@ async function createHub({ history = [], busy = false } = {}) {
     runner: (id, extra = {}) => hub.join(id, { role: 'interactive', sessionGuid: SESSION, busy, history, ...extra }),
     event: (id, event) => hub.send(id, { type: 'session_event', sessionGuid: SESSION, event }),
     input: (text = 'hello', inputId = ID) => hub.send('web', { type: 'input', sessionGuid: SESSION, text, inputId }),
+    received: id => inboxes.get(id),
     inputsAt: id => inboxes.get(id).filter(m => m.type === 'input').map(m => m.text),
     states: (inputId = ID) => inboxes.get('web').filter(m => m.type === 'input_receipt' && m.receipt.inputId === inputId).map(m => m.receipt.state),
     async check(...inputIds) {
@@ -48,6 +49,27 @@ async function createHub({ history = [], busy = false } = {}) {
   await hub.runner('pi-1')
   return hub
 }
+
+describe('notices', () => {
+  it('reach only pages viewing the affected session or host, and closing a session is not an error', async () => {
+    const hub = await createHub()
+    const notices = id => hub.received(id).filter(m => m.type === 'notice').map(m => [m.level, m.message])
+    await hub.join('host', { role: 'host-supervisor', hostId: 'host-1', hostname: 'laptop' })
+    await hub.join('elsewhere', { role: 'web' }, { kind: 'admin' })
+    await hub.join('other-pi', { role: 'interactive', sessionGuid: 'session-2' }, { kind: 'machine', machineId: 'host-2' })
+    await hub.send('elsewhere', { type: 'attach', sessionGuid: 'session-2' })
+    await hub.send('web', { type: 'attach', sessionGuid: SESSION })
+    hub.drop('pi-1')
+    await hub.send('host', { type: 'runner_status', sessionGuid: SESSION, status: 'error', error: 'boom' })
+    hub.drop('host')
+    expect(notices('elsewhere')).toEqual([])
+    expect(notices('web')).toEqual([
+      ['info', 'Session closed: session-'],
+      ['error', 'Background runner error for session-1: boom'],
+      ['info', 'Host disconnected: laptop'],
+    ])
+  })
+})
 
 describe('server delivery receipts', () => {
   it('calls an input delivered only once the agent reports it, and never dispatches a repeated ID twice', async () => {
@@ -201,6 +223,46 @@ function openPage({ stored = {}, fetch, start = false } = {}) {
     stored: () => ({ ...w.localStorage }),
   }
 }
+
+describe('older messages', () => {
+  it('marks a history that was cut by the server, by live growth, or by the runner itself', async () => {
+    const rows = (count, size) => Array.from({ length: count }, (_, i) => ({ role: 'user', text: 'x'.repeat(size), timestamp: i + 1 }))
+    const trimmed = async options => (await (await createHub(options)).snapshot()).historyTrimmed
+    expect(await trimmed({ history: rows(5, 100), maxSessionHistoryBytes: 2000 })).toBeUndefined()
+    expect(await trimmed({ history: rows(50, 100), maxSessionHistoryBytes: 2000 })).toBe(true)
+    expect(await trimmed({ history: rows(85, 49_000) })).toBe(true)
+    const hub = await createHub({ history: rows(10, 100), maxSessionHistoryBytes: 2000 })
+    for (const message of rows(10, 100)) await hub.event('pi-1', { type: 'message', message })
+    expect((await hub.snapshot()).historyTrimmed).toBe(true)
+  })
+
+  it('says so only once everything available is on screen', () => {
+    const page = openPage()
+    const { socket } = page.connect()
+    page.w.__test.attachSession('s1')
+    const show = (count, historyTrimmed) => {
+      socket.receive({ type: 'session_snapshot', session: { sessionGuid: 's1', historyTrimmed, queuedInputs: [], activeTools: [],
+        history: Array.from({ length: count }, (_, i) => ({ role: 'user', text: 'm', timestamp: i + 1 })) } })
+      return !!page.w.document.querySelector('.history-trimmed')
+    }
+    expect([show(3, false), show(3, true), show(250, true)]).toEqual([false, true, false])
+    page.w.document.querySelector('button.load-older').click()
+    expect(page.w.document.querySelectorAll('.history-trimmed')).toHaveLength(1)
+  })
+
+  it('offers a visible button until the whole transcript is loaded', () => {
+    const page = openPage()
+    const { socket } = page.connect()
+    page.w.__test.attachSession('s1')
+    const history = Array.from({ length: 450 }, (_, i) => ({ role: 'user', text: `message ${i + 1}`, timestamp: i + 1 }))
+    socket.receive({ type: 'session_snapshot', session: { sessionGuid: 's1', history, queuedInputs: [], activeTools: [] } })
+    const rows = () => page.w.document.querySelectorAll('#messages-history .message.user').length
+    const button = () => page.w.document.querySelector('#messages-history button.load-older')
+    const counts = [rows()]
+    while (button()) { button().click(); counts.push(rows()) }
+    expect(counts).toEqual([200, 400, 450])
+  })
+})
 
 describe('browser outbox and drafts', () => {
   it('keeps a message lost on a frozen connection and retries it under the same ID', () => {
