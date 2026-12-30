@@ -718,6 +718,8 @@ export function createServerCore(
     if (message.sessionGuid && message.sessionGuid !== client.sessionGuid) return
 
     receipts.runnerEvent(message.event)
+    // Clean the event itself: it is also forwarded to browsers as is.
+    if (message.event?.type === 'session_name') message.event.sessionName = cleanSessionName(message.event.sessionName)
     if (message.event?.type === 'input_status') {
       if (message.event.input.sessionGuid === session.sessionGuid) control.event(connId, message.event.input)
       return
@@ -764,7 +766,7 @@ export function createServerCore(
     session.hostId = hostId || session.hostId
     session.hostname = message.hostname || session.hostname || hosts.get(hostId)?.hostname || null
     session.sessionFile = message.sessionFile || session.sessionFile
-    session.sessionName = message.sessionName || session.sessionName
+    session.sessionName = cleanSessionName(message.sessionName) || session.sessionName
     session.cwd = message.cwd || session.cwd
     session.preview =
       getSessionPreview({
@@ -1707,7 +1709,7 @@ export function createServerCore(
     return {
       sessionGuid: String(session?.sessionGuid || ''),
       sessionFile: session?.sessionFile || null,
-      sessionName: session?.sessionName || null,
+      sessionName: cleanSessionName(session?.sessionName),
       cwd: session?.cwd || null,
       preview: session?.preview || null,
       lastMessageAt: session?.lastMessageAt || 0,
@@ -1722,7 +1724,7 @@ export function createServerCore(
     return {
       sessionGuid: String(snapshot.sessionGuid || ''),
       sessionFile: snapshot.sessionFile || null,
-      sessionName: snapshot.sessionName || null,
+      sessionName: cleanSessionName(snapshot.sessionName),
       cwd: snapshot.cwd || null,
       model: snapshot.model || null,
       history: Array.isArray(snapshot.history) ? snapshot.history : [],
@@ -1845,6 +1847,11 @@ function limitHistoryByBytes(
     bytes,
     dropped: start,
   }
+}
+
+/** OMP starts some titles with a Nerd Font icon: a private-use character that browsers cannot draw. */
+function cleanSessionName(name: string | null | undefined): string | null {
+  return String(name || '').replace(/[\u{E000}-\u{F8FF}\u{F0000}-\u{10FFFD}]/gu, '').trim() || null
 }
 
 function wasTrimmed(limited: { bytes: number; dropped: number }): boolean {

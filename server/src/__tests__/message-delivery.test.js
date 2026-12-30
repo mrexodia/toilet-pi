@@ -50,6 +50,23 @@ async function createHub({ history = [], busy = false, maxSessionHistoryBytes } 
   return hub
 }
 
+describe('session names', () => {
+  it('drops terminal-only icons from every source but keeps real characters and emoji', async () => {
+    const icon = '\u{F0297}'
+    const hub = await createHub()
+    const name = async () => (await hub.snapshot()).sessionName
+    await hub.runner('pi-2', { sessionName: `${icon} PPC: Add ELF support` })
+    expect(await name()).toBe('PPC: Add ELF support')
+    await hub.event('pi-2', { type: 'session_name', sessionName: `${icon} Größe 日本 🎲` })
+    expect(await name()).toBe('Größe 日本 🎲')
+    expect(hub.received('web').findLast(m => m.event?.type === 'session_name').event.sessionName).toBe('Größe 日本 🎲')
+    await hub.join('host', { role: 'host-supervisor', hostId: 'host-1' })
+    await hub.send('host', { type: 'host_sessions', hostId: 'host-1', sessions: [{ sessionGuid: 'old', sessionName: `${icon} Inactive one` }] })
+    const sessions = hub.received('web').findLast(m => m.type === 'overview').hosts.flatMap(h => h.sessions)
+    expect(sessions.find(s => s.sessionGuid === 'old').sessionName).toBe('Inactive one')
+  })
+})
+
 describe('notices', () => {
   it('reach only pages viewing the affected session or host, and closing a session is not an error', async () => {
     const hub = await createHub()
