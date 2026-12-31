@@ -91,6 +91,32 @@ test("prefix hashes ignore unique tasks, share growing view ancestors, and isola
 	assert.deepEqual(compactionPrefixKeys(override, "openai-responses", "account/session"), []);
 });
 
+test("OpenAI implicit/OAuth mode splits stable view into a separate user message so prefix caching holds", () => {
+	for (const n of [0, 3, 4, 5, 8, 9]) {
+		const a = payload(n, "Compaction: compress message 40");
+		const b = payload(n, "Compaction: merge lines 40+1 and 41+1");
+		const original = a.input[1].content[0].text;
+		cacheViewOpenAI(a, false);
+		cacheViewOpenAI(b, false);
+		assert.equal(a.input.length, 3);
+		assert.equal(a.input[1].role, "user");
+		assert.equal(a.input[2].role, "user");
+		const joined = [...a.input[1].content, ...a.input[2].content].map((x: any) => x.text).join("");
+		assert.equal(joined, original);
+		assert.equal(a.input[1].content.length, Math.floor(n / 4) + 1);
+		assert.equal(a.input[2].content.length, 1);
+		assert.deepEqual(a.input[1], b.input[1], "stable view message must be identical across different tasks");
+		assert.equal(a.prompt_cache_options, undefined);
+		assert.deepEqual(
+			compactionPrefixKeys(a, "openai-responses", "oauth/session", true),
+			compactionPrefixKeys(b, "openai-responses", "oauth/session", true),
+		);
+		const once = structuredClone(a);
+		cacheViewOpenAI(a, false);
+		assert.deepEqual(a, once, "implicit split must be idempotent");
+	}
+});
+
 test("real pi-ai OpenAI conversion gates explicit caching on model support and respects disabled caching", async () => {
 	const models = createModels(); models.setProvider(openaiProvider());
 	const model = models.getModel("openai", "gpt-6-luna")!;
@@ -109,11 +135,17 @@ test("real pi-ai OpenAI conversion gates explicit caching on model support and r
 				onPayload: payload => {
 					captured = true;
 					const wire = payload as any;
-					const blocks = wire.input.find((m: any) => m.role === "user").content;
+					const userMsgs = wire.input.filter((m: any) => m.role === "user");
+					const blocks = userMsgs.flatMap((m: any) => m.content);
 					const enabled = capable && retention !== "none";
 					const explicit = enabled && apiKey.startsWith("sk-");
 					assert.equal(blocks.map((b: any) => b.text).join(""), text);
+					assert.equal(userMsgs.length, enabled && !explicit ? 2 : 1);
 					assert.equal(blocks.length, enabled ? 4 : 1);
+					if (enabled && !explicit) {
+						assert.equal(userMsgs[0].content.length, 3);
+						assert.equal(userMsgs[1].content.length, 1);
+					}
 					assert.equal(blocks.filter((b: any) => b.prompt_cache_breakpoint).length, explicit ? 1 : 0);
 					assert.equal(wire.tools.length, 1, "turn tool definitions must not be removed by the cache adapter");
 					if (explicit && task.startsWith("Compaction:")) assert.equal(wire.prompt_cache_options.mode, "explicit");

@@ -2,16 +2,18 @@
 
 import { cut, nbytes, NODE } from "./tree.ts";
 
-const RULER = "-".repeat(NODE);
+/** Target length asked in compaction prompts to offset systematic LLM overshoot above the 512-byte hard cap. */
+export const TARGET = 420;
+const RULER = "-".repeat(TARGET);
 
-export const LEAF = `Compaction: compress message {id} into one line of at most ${NODE} bytes
-(about 70 words), the length of this ruler:
+export const LEAF = `Compaction: compress message {id} into one line of about ${TARGET} bytes
+(about 55 words, hard limit ${NODE} bytes), the length of this ruler:
 ${RULER}
 <input>
 `;
 
-export const MERGE = `Compaction: merge lines {a} and {b}, adjacent, into one line of at most
-${NODE} bytes (about 70 words), the length of this ruler:
+export const MERGE = `Compaction: merge lines {a} and {b}, adjacent, into one line of about
+${TARGET} bytes (about 55 words, hard limit ${NODE} bytes), the length of this ruler:
 ${RULER}
 <chat> may hold their messages, {id} to {end}, in more detail: take details
 of them from there too.
@@ -23,10 +25,13 @@ export const HEAD =
 	"Turn (not a compaction): the user's new message. Do what it asks, with your tools, and reply to the user:\n";
 
 export function tooLong(line: string): string {
+	const size = nbytes(line);
+	const over = Math.max(1, size - NODE);
+	const trim = Math.max(over + 50, size - TARGET);
 	return (
-		`Too long: your line is ${nbytes(line)} bytes, over the ${NODE}-byte limit. Write\n` +
-		"the whole line again for the same <input>, cutting just enough of the\n" +
-		`least valuable items to fit before this cut:\n${cut(line)}| ← LIMIT`
+		`Too long: your line is ${size} bytes (${over} bytes over the ${NODE}-byte limit). Write\n` +
+		`the whole line again for the same <input>, cutting at least ${trim} bytes of the\n` +
+		`least valuable items so it fits comfortably before this cut:\n${cut(line)}| ← LIMIT`
 	);
 }
 

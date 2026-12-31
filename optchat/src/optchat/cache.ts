@@ -77,31 +77,40 @@ type ResponsesPayload = {
 	[key: string]: unknown;
 };
 
-/** Only call for capable OpenAI Responses models with caching enabled. ChatGPT OAuth gets ordinary text blocks:
- * pi-ai intentionally omits explicit cache options for that auth path, even on models declaring the capability.
+/** Only call for capable OpenAI Responses models with caching enabled. ChatGPT OAuth gets a separate user
+ * message for the stable view blocks (without explicit cache fields that OAuth rejects), so OpenAI's
+ * automatic prefix cache hits across consecutive compactions and turns.
  */
 export function cacheViewOpenAI(payload: unknown, explicit = true): void {
 	if (payload === null || typeof payload !== "object") return;
 	const body = payload as ResponsesPayload;
 	if (!Array.isArray(body.input)) return;
-	const first = body.input.find(m => m.role === "user");
-	if (first === undefined) return;
+	const userIdx = body.input.findIndex((m) => m.role === "user");
+	if (userIdx < 0) return;
+	const first = body.input[userIdx]!;
 	const content = typeof first.content === "string" ? [{ type: "input_text", text: first.content }] : first.content;
 	if (!Array.isArray(content)) return;
-	const at = content.findIndex(b => b.type === "input_text" && b.text?.startsWith("<chat>\n"));
+	const at = content.findIndex((b) => b.type === "input_text" && b.text?.startsWith("<chat>\n"));
 	if (at < 0) return;
 	const text = content[at]!.text!;
 	const end = text.indexOf("\n</chat>\n");
 	if (end < 0) return;
 	const split = splitView(text, end + 1);
 	const { prompt_cache_breakpoint: _mark, ...original } = content[at]!;
-	const blocks: Block[] = split.texts.map(text => ({ ...original, text }));
-	if (explicit) blocks[split.mark]!.prompt_cache_breakpoint = { mode: "explicit" };
-	first.content = [...content.slice(0, at), ...blocks, ...content.slice(at + 1)];
-	if (explicit && split.task.startsWith("Compaction:")) {
-		// Disable the implicit end-of-request write, not the stable view write. Preserve a requested TTL.
-		body.prompt_cache_options = { ...body.prompt_cache_options, mode: "explicit" };
+	const blocks: Block[] = split.texts.map((t) => ({ ...original, text: t }));
+	if (explicit) {
+		blocks[split.mark]!.prompt_cache_breakpoint = { mode: "explicit" };
+		first.content = [...content.slice(0, at), ...blocks, ...content.slice(at + 1)];
+		if (split.task.startsWith("Compaction:")) {
+			// Disable the implicit end-of-request write, not the stable view write. Preserve a requested TTL.
+			body.prompt_cache_options = { ...body.prompt_cache_options, mode: "explicit" };
+		}
+		return;
 	}
+	const { id: _id, ...envelope } = first;
+	const viewMsg: Input = { ...first, content: [...content.slice(0, at), ...blocks.slice(0, split.mark + 1)] };
+	const tailMsg: Input = { ...envelope, content: [blocks[split.mark + 1]!, ...content.slice(at + 1)] };
+	body.input.splice(userIdx, 1, viewMsg, tailMsg);
 }
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -121,17 +130,30 @@ export function compactionPrefixKeys(payload: unknown, api: string, scope: unkno
 	const first = messages[at] as Input;
 	const content = first.content;
 	if (!Array.isArray(content)) return [];
-	const opening = content.findIndex(b => b.text === "<chat>\n");
+	const opening = content.findIndex((b) => b.text === "<chat>\n");
 	if (opening < 0) return [];
+	let tailText: string | undefined;
+	let end = -1;
 	const tail = content.findIndex((b, i) => i > opening && typeof b.text === "string" && /(?:^|\n)<\/chat>\n/.test(b.text));
-	if (tail < 0) return [];
-	const text = content[tail]!.text!;
-	const closing = text.startsWith("</chat>\n") ? 0 : text.indexOf("\n</chat>\n") + 1;
-	if (!text.slice(closing + "</chat>\n".length).startsWith("Compaction:")) return [];
-	const marker = api === "anthropic-messages" ? "cache_control" : "prompt_cache_breakpoint";
-	const end = implicitOpenAI && api === "openai-responses" ? tail - 1
-		: content.findLastIndex((b, i) => i >= opening && i < tail && b[marker] !== undefined);
-	if (end < opening) return [];
+	if (tail >= 0) {
+		tailText = content[tail]!.text!;
+		const marker = api === "anthropic-messages" ? "cache_control" : "prompt_cache_breakpoint";
+		end =
+			implicitOpenAI && api === "openai-responses"
+				? tail - 1
+				: content.findLastIndex((b, i) => i >= opening && i < tail && b[marker] !== undefined);
+	} else if (implicitOpenAI && api === "openai-responses") {
+		const next = messages[at + 1] as Input | undefined;
+		const nextContent = next?.role === "user" && Array.isArray(next.content) ? next.content : undefined;
+		const nextTail = nextContent?.find((b) => typeof b.text === "string" && /(?:^|\n)<\/chat>\n/.test(b.text));
+		if (nextTail !== undefined) {
+			tailText = nextTail.text!;
+			end = content.length - 1;
+		}
+	}
+	if (tailText === undefined || end < opening) return [];
+	const closing = tailText.startsWith("</chat>\n") ? 0 : tailText.indexOf("\n</chat>\n") + 1;
+	if (!tailText.slice(closing + "</chat>\n".length).startsWith("Compaction:")) return [];
 	const { [field]: _messages, ...head } = body;
 	const { content: _content, ...envelope } = first;
 	let key = hash(JSON.stringify([scope, head, messages.slice(0, at), envelope, content.slice(0, opening)]));

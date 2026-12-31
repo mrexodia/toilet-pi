@@ -333,6 +333,30 @@ test("a later summary retry failure keeps the shortest line already received", a
 	}
 });
 
+test("summary retries stop early when near-limit answers stall or stay within slack after 3 attempts", async () => {
+	const faux = fauxProvider();
+	faux.setResponses([
+		fauxAssistantMessage("a".repeat(540)),
+		fauxAssistantMessage("b".repeat(550)),
+		fauxAssistantMessage("c".repeat(545)),
+		fauxAssistantMessage("should never be called 4"),
+		fauxAssistantMessage("should never be called 5"),
+	]);
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const { harness, root, optchat, reports } = await open(new MemoryStorage(), models, home);
+	try {
+		await (await optchat.note("original source ".repeat(200))).wait(context);
+		await optchat.idle({ signal: AbortSignal.timeout(5000) });
+		assert.deepEqual(reports, []);
+		assert.equal(faux.state.callCount, 3);
+		assert.equal((await harness.snapshot(NodeDoc, root.id, "0/0", context))?.text, "a".repeat(540));
+	} finally {
+		await optchat.stop();
+		await harness.close(context);
+	}
+});
+
 test("a repeated steering-message head cannot replace the original input or tool history", async () => {
 	const faux = fauxProvider();
 	let optchat: Optchat;

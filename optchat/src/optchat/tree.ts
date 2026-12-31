@@ -9,7 +9,7 @@ export type Part = [number, number];
 
 export const NODE = 512; // a node's limit, in bytes
 export const HIGH = 128_000; // the view merges once it passes this, down to HIGH/2
-export const SEEN = 32_000; // the compactions' view: the same sawtooth, a quarter the size
+export const SEEN = 16_000; // the compactions' view: 8-16 KB sawtooth (halved from 32 KB after causal trKL check)
 /** The views' ceilings, adjustable for tests. */
 export const limits = { high: HIGH, seen: SEEN };
 export const JOBS = 8; // compactions running at once

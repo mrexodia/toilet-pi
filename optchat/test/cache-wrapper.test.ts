@@ -99,9 +99,11 @@ test("ChatGPT/unknown auth uses ordinary text blocks and bounded coordination, n
 		const b = f.call("Compaction: b");
 		await sleep(5); assert.equal(f.sent.length, 1);
 		const wire = f.sent[0]!.payload;
-		assert.equal(wire.input[1].content.length, 4);
+		assert.equal(wire.input.length, 3);
+		assert.equal(wire.input[1].content.length, 3);
+		assert.equal(wire.input[2].content.length, 1);
 		assert.equal(wire.prompt_cache_options, undefined);
-		assert.ok(wire.input[1].content.every((block: any) => block.prompt_cache_breakpoint === undefined));
+		assert.ok([...wire.input[1].content, ...wire.input[2].content].every((block: any) => block.prompt_cache_breakpoint === undefined));
 		await f.sent[0]!.event("response.output_item.added");
 		await f.until(2);
 		for (const sent of f.sent) sent.finish();

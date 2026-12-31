@@ -239,6 +239,8 @@ async function compact(
 	const base: Message[] = [system, user(`${view}${taskOf(p)}${safeSource}\n</input>`, runtime.now())];
 	let messages = base;
 	const found: string[] = [];
+	let bestBytes = Number.POSITIVE_INFINITY;
+	let stalled = 0;
 	let usage: AiUsage | undefined;
 	let calls = 0;
 	for (let tries = 0; tries < TRIES; tries++) {
@@ -269,7 +271,16 @@ async function compact(
 			continue;
 		}
 		found.push(text);
-		if (nbytes(text) <= NODE) break;
+		const size = nbytes(text);
+		if (size <= NODE) break;
+		if (size < bestBytes) {
+			bestBytes = size;
+			stalled = 0;
+		} else {
+			stalled += 1;
+		}
+		// Stop burning retries when we already have a near-limit line that stopped shrinking or is within ~6% slack after 3 tries.
+		if ((bestBytes <= NODE + 88 && stalled >= 2) || (tries >= 2 && bestBytes <= NODE + 32)) break;
 		// Retry the original input with one bounded note, never prior answers, thoughts or tool calls.
 		messages = [...base, user(tooLong(text), runtime.now())];
 	}
