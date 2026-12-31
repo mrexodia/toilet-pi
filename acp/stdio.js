@@ -75,7 +75,10 @@ export class EditorFront {
 
   async #initialize(params) {
     if (this.#session) throw new RpcError(-32600, "Already initialized");
-    const session = this.#session = new AcpSession({ ...this.#agent, clientInfo: params.clientInfo, clientCapabilities: params.clientCapabilities });
+    const { clientInfo, clientCapabilities: { auth, ...clientCapabilities } = {} } = params;
+    // An editor would add a terminal sign-in's arguments to our command instead of the agent's.
+    if (auth) clientCapabilities.auth = { ...auth, terminal: false };
+    const session = this.#session = new AcpSession({ ...this.#agent, clientInfo, clientCapabilities });
     session.front = this;
     session.on("closed", ({ expected }) => {
       if (expected) return;

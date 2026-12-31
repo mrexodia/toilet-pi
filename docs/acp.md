@@ -34,9 +34,11 @@ The connection to the server uses the connect URL saved by `/toilet-pi setup` in
 | Ctrl+L | Choose the model |
 | Ctrl+C | Clear the input; twice to quit |
 
-`/model`, `/thinking`, `/mode`, `/new`, `/resume`, `/keys`, and `/quit` belong to the chat. Other slash commands go to the agent, and the ones it announces are completed.
+`/model`, `/thinking`, `/mode`, `/new`, `/resume`, `/login`, `/keys`, and `/quit` belong to the chat. Other slash commands go to the agent, and the ones it announces are completed.
 
 Completing a file inserts its path; the file itself is not attached, and the agent reads it if it needs to. A pasted image is sent when its `[image #1]` marker is still in the message.
+
+If the agent is not signed in, the chat first asks how to sign in; `/login` opens the same list later. Some methods open the browser, others run the agent's own sign-in in this terminal and then return to the conversation. Without the chat (`--headless`), sign in with the agent itself first.
 
 A permission prompt can be answered in the terminal or on the web; the first answer counts. On the web, reply `yes`, `no`, or `always` (when offered), with the ID shown when several prompts are open.
 

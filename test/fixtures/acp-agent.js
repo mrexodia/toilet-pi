@@ -1,5 +1,20 @@
 // A scripted ACP agent. The prompt's first word picks what it does.
+import { existsSync, writeFileSync } from "node:fs";
 import { RpcError, RpcPeer } from "../../acp/rpc.js";
+
+// FAKE_LOGIN names a file that exists once somebody has signed in.
+const { FAKE_LOGIN } = process.env;
+const signIn = () => writeFileSync(FAKE_LOGIN, "");
+if (process.argv.includes("--login")) {
+  if (process.env.FAKE_LOGIN_FAILS) process.exit(1);
+  signIn();
+  process.exit(0);
+}
+const requireLogin = () => { if (FAKE_LOGIN && !existsSync(FAKE_LOGIN)) throw new RpcError(-32000, "Authentication required"); };
+const authMethods = (client) => (FAKE_LOGIN ? [
+  { id: "browser", name: "Browser" }, { id: "stuck", name: "Stuck" }, { id: "broken", name: "Broken" }, { id: "later", name: "From the future", type: "telepathy" },
+  ...(client?.auth?.terminal ? [{ id: "terminal", name: "Terminal", type: "terminal", args: ["--login"] }] : []),
+] : []);
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const peer = new RpcPeer(process.stdin, process.stdout);
@@ -80,15 +95,21 @@ peer.onRequest = async (method, params) => {
   switch (method) {
     case "initialize": return {
       protocolVersion: 1, agentInfo: { name: process.env.FAKE_STEERS ? "Antigravity ACP Server" : "fake", version: "1" },
-      agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { list: {}, resume: {}, close: {} } }, authMethods: [],
+      agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { list: {}, resume: {}, close: {} } }, authMethods: authMethods(params.clientCapabilities),
     };
+    case "authenticate":
+      if (params.methodId === "stuck") return new Promise(() => {});
+      if (params.methodId !== "browser") throw new RpcError(-32000, "No browser is available here");
+      signIn();
+      return {};
     case "session/new": {
+      requireLogin();
       const sessionId = `new-${process.pid}-${++count}`;
       update(sessionId, "available_commands_update", { availableCommands: [{ name: "compact", description: "Shorten the conversation" }] });
       return { sessionId, configOptions: configOptions(), models: models() };
     }
     case "session/load":
-      if (!saved.has(params.sessionId)) throw new RpcError(-32002, `Session not found: ${params.sessionId}`);
+      if (!saved.has(params.sessionId) && !FAKE_LOGIN) throw new RpcError(-32002, `Session not found: ${params.sessionId}`);
       update(params.sessionId, "user_message_chunk", { content: { type: "text", text: "earlier " }, messageId: "u1" });
       update(params.sessionId, "user_message_chunk", { content: { type: "text", text: "question" }, messageId: "u1" });
       say(params.sessionId, "earlier answer", "a1");
@@ -101,7 +122,7 @@ peer.onRequest = async (method, params) => {
       else level = params.value;
       update(params.sessionId, "config_option_update", { configOptions: configOptions() });
       return { configOptions: configOptions() };
-    case "session/prompt": return prompt(params);
+    case "session/prompt": requireLogin(); return prompt(params);
     case "session/close": return {};
     default: throw new RpcError(-32601, `Method not found: ${method}`);
   }

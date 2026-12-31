@@ -88,24 +88,31 @@ export function parseAcpArgs(argv) {
   };
 }
 
-/** Sign-in belongs to the agent's own program. */
+/** Our own "connection closed" has the same code. */
+export const needsSignIn = (error) => error?.code === -32000 && /auth|sign|log ?in|credential/i.test(error.message);
+
 export function explain(error, name) {
-  return error?.code === -32000 && /auth|sign|log ?in|credential/i.test(error.message) ? new Error(`${name} is not signed in. Run ${name} on its own once to sign in, then try again. (${error.message})`) : error;
+  return needsSignIn(error) ? new Error(`${name} is not signed in. Run ${name} on its own once to sign in, then try again. (${error.message})`) : error;
 }
 
-/** Start the agent and its first conversation. `choose` picks one from a list. */
-export async function openSession(options, choose = null) {
+/** Start the agent and its first conversation. `choose` picks one from a list; `signIn` says whether it is worth trying again. */
+export async function openSession(options, choose = null, signIn = null) {
   const session = new AcpSession(options.agent);
+  const signedIn = async (action) => {
+    for (;;) {
+      try { return await action(); } catch (error) { if (!signIn || !needsSignIn(error) || !await signIn(session)) throw error; }
+    }
+  };
   try {
     await session.start();
     let sessionId = options.resume;
     if (options.latest || options.pick) {
-      const sessions = await session.list();
+      const sessions = await signedIn(() => session.list());
       if (sessions.length === 0) throw new Error(`${options.agent.name} has no earlier conversations in ${options.agent.cwd}`);
       sessionId = options.latest ? sessions[0].sessionId : choose ? await choose(sessions, session) : null;
       if (options.pick && !choose) throw usage("--resume needs a conversation ID here.");
     }
-    await session.open({ sessionId });
+    await signedIn(() => session.open({ sessionId }));
     await session.configure(options.settings);
     return session;
   } catch (error) {

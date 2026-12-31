@@ -7,7 +7,7 @@ import { CombinedAutocompleteProvider, Container, Editor, isKeyRelease, Loader, 
 import { getAgentDir } from "../toilet-pi-config.js";
 import { HubRunner } from "./hub.js";
 import { clipboardImage } from "./images.js";
-import { openSession } from "./main.js";
+import { needsSignIn, openSession } from "./main.js";
 import { optionChoices } from "./session.js";
 import { oneLine } from "./tools.js";
 import { color, duration, editorTheme, itemView, Lines, PermissionPrompt, Picker, spread } from "./tui-parts.js";
@@ -19,6 +19,7 @@ const COMMANDS = [
   { name: "mode", description: "Choose the agent's mode" },
   { name: "new", description: "Start a new conversation" },
   { name: "resume", description: "Reopen an earlier conversation" },
+  { name: "login", description: "Sign in to the agent" },
   { name: "keys", description: "Show the keyboard shortcuts" },
   { name: "quit", description: "Leave; the conversation stays with the agent" },
 ];
@@ -64,6 +65,8 @@ export class ChatUi {
   #timer = null;
   #picker = null;
   #prompt = null;
+  /** Stops waiting for a sign-in in the browser. */
+  #cancelSignIn = null;
   #hint = "";
   #hintTimer = null;
   #lastKeyAt = 0;
@@ -107,6 +110,11 @@ export class ChatUi {
     this.#loader?.stop();
     for (const off of this.#off.splice(0)) off();
     this.#loader = this.#picker = this.#prompt = null;
+    if (!this.#tui.stopped) this.#release();
+  }
+
+  /** Give the terminal back, with the conversation left on it. */
+  #release() {
     this.#below.clear();
     // The renderer blanks the cell under the cursor on its way out.
     this.#below.addChild(new Lines(() => [""]));
@@ -117,6 +125,7 @@ export class ChatUi {
   attach(session, hub) {
     this.#session = session;
     this.#hub = hub;
+    session.signInHint = "Type /login in the terminal to sign in, then try again.";
     const on = (event, handler) => {
       session.on(event, handler);
       this.#off.push(() => session.off(event, handler));
@@ -269,6 +278,7 @@ export class ChatUi {
       else { this.#quitArmedAt = Date.now(); this.#flash("Press Ctrl+C again to quit"); }
       return consume;
     }
+    if (this.#cancelSignIn && matchesKey(data, "escape")) { this.#cancelSignIn(); return consume; }
     if (!this.#session) return undefined;
     if (matchesKey(data, "ctrl+o")) {
       this.#view.expanded = !this.#view.expanded;
@@ -344,13 +354,82 @@ export class ChatUi {
         const sessionId = await this.chooseSession(sessions, this.#session.sessionId);
         if (sessionId !== null && sessionId !== this.#session.sessionId) await this.#session.open({ sessionId });
       });
+      case "login": return this.#try(() => this.signIn(this.#session));
       case "keys": return this.#say(KEYS);
       case "quit": return this.quit("user");
     }
   }
 
   async #try(action) {
-    try { await action(); } catch (error) { this.#transcript.addChild(itemView({ type: "notice", level: "error", text: error.message }, this.#view)); this.#tui.requestRender(); }
+    try { await action(); } catch (error) { this.#sayError(needsSignIn(error) ? `${error.message}. ${this.#session.signInHint}` : error.message); }
+  }
+
+  #sayError(text) {
+    this.#transcript.addChild(itemView({ type: "notice", level: "error", text }, this.#view));
+    this.#tui.requestRender();
+  }
+
+  /** Works before there is a conversation too. @returns {Promise<boolean>} false if the user gave up */
+  async signIn(session) {
+    if (session.busy) throw new Error("Wait for the agent to finish, or stop it first");
+    if (session.authMethods.length === 0) throw new Error(`${this.#agentName} offers no way to sign in here. Run ${this.#agentName} on its own to sign in, then try again.`);
+    const items = session.authMethods.map((method) => ({ value: method.id, label: oneLine(method.name) || method.id, description: oneLine(method.description ?? "") }));
+    for (;;) {
+      if (!this.#session) this.#busyLine(null);
+      const id = await this.#pick(`Sign in to ${this.#agentName}`, items);
+      if (id === null) return false;
+      const method = session.authMethods.find((each) => each.id === id);
+      try {
+        if (method.type === "terminal") await this.#signInHere(session, method);
+        else if (!await this.#signInElsewhere(session, method)) continue;
+        this.#say("✓ Signed in");
+        return true;
+      } catch (error) {
+        if (session.closed) throw error;
+        this.#sayError(error.message);
+      } finally {
+        if (this.#session) this.#onBusy(); else { this.#busyLine(`Starting ${this.#agentName}`); this.#layout(); }
+      }
+    }
+  }
+
+  /** @returns {Promise<boolean>} false if the user stopped waiting */
+  async #signInElsewhere(session, method) {
+    const waiting = new AbortController();
+    this.#cancelSignIn = () => waiting.abort();
+    this.#busyLine(`Waiting for "${oneLine(method.name) || method.id}", which may open your browser · Esc to cancel`);
+    this.#layout();
+    try {
+      await session.authenticate(method.id, waiting.signal);
+      return true;
+    } catch (error) {
+      if (waiting.signal.aborted) return false;
+      throw error;
+    } finally {
+      this.#cancelSignIn = null;
+    }
+  }
+
+  /** Lets the agent's own sign-in use this terminal. */
+  async #signInHere(session, method) {
+    this.#busyLine(null);
+    this.#release();
+    // Ctrl+C is for the sign-in, but reaches us as well.
+    const ignore = () => {};
+    process.on("SIGINT", ignore);
+    let code;
+    try {
+      process.stderr.write(`\nRunning: ${oneLine([session.command, ...session.loginArgs(method)].join(" "))}\n\n`);
+      code = await new Promise((resolve, reject) => session.startLogin(method).once("error", reject).once("exit", resolve));
+    } finally {
+      process.off("SIGINT", ignore);
+      this.#tui.start();
+      this.#busyLine(`Starting ${this.#agentName}`);
+      this.#layout();
+      this.#tui.requestRender(true);
+    }
+    if (code !== 0) throw new Error("The sign-in did not finish");
+    await session.restart();
   }
 
   /** @returns {Promise<string | null>} */
@@ -398,11 +477,12 @@ export async function runTui(options, terminal) {
   const cancelled = Symbol();
   let session = null, hub = null, reason;
   try {
-    const opening = openSession(options, async (sessions) => {
+    const agent = { ...options.agent, clientCapabilities: { auth: { terminal: true } } };
+    const opening = openSession({ ...options, agent }, async (sessions) => {
       const sessionId = await ui.chooseSession(sessions);
       if (sessionId === null) ui.quit("user");
       return sessionId ?? new Promise(() => {});
-    });
+    }, (starting) => ui.signIn(starting));
     opening.catch(() => {});
     session = await Promise.race([opening, ui.done.then(() => cancelled)]);
     if (session === cancelled) return 0;

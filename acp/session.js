@@ -55,6 +55,7 @@ export class AcpSession extends EventEmitter {
   #turn = null;
   #quietTimer = null;
   #closing = false;
+  #restarting = false;
   #idPrefix = randomBytes(4).toString("hex");
   #nextItem = 1;
   #start;
@@ -75,6 +76,8 @@ export class AcpSession extends EventEmitter {
     this.permissions = new Map();
     /** An editor in front of this session takes what the terminal can't: other requests, and every raw update. */
     this.front = null;
+    /** What to do about an expired sign-in. */
+    this.signInHint = `Sign in with ${name} itself, then try again.`;
   }
 
   get sessionId() { return this.state.sessionId; }
@@ -139,6 +142,10 @@ export class AcpSession extends EventEmitter {
   async close() {
     if (this.#closing) return this.exited;
     this.#closing = true;
+    await this.#stopAgent();
+  }
+
+  async #stopAgent() {
     const child = this.#child;
     if (!child) return;
     try { child.stdin.end(); } catch { /* already gone */ }
@@ -148,6 +155,50 @@ export class AcpSession extends EventEmitter {
     // Agents started through a .cmd shim are grandchildren on Windows.
     if (process.platform === "win32" && child.pid) await new Promise((resolve) => execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true }, resolve));
     else child.kill("SIGKILL");
+  }
+
+  // --- signing in --------------------------------------------------------------------------------------------------
+
+  /** Without a type, a method is one the agent carries out itself. */
+  get authMethods() {
+    return (Array.isArray(this.init?.authMethods) ? this.init.authMethods : []).filter((method) => typeof method?.id === "string" && ["agent", "terminal"].includes(method.type ?? "agent"));
+  }
+
+  /** The agent does the work, usually in the browser. Aborting stops the wait and tells the agent. */
+  async authenticate(methodId, signal) {
+    const peer = this.#peer;
+    const answer = this.request("authenticate", { methodId });
+    const aborted = new Promise((_, reject) => signal?.addEventListener("abort", () => {
+      peer.cancel(answer.id);
+      reject(signal.reason);
+    }, { once: true }));
+    await Promise.race([answer, aborted]);
+  }
+
+  /** The command behind a "terminal" method: the agent's own, with more arguments. Needs a restart afterwards. */
+  startLogin(method) {
+    return this.#start(this.command, this.loginArgs(method), { cwd: this.cwd, stdio: "inherit", env: { ...process.env, ...method.env } });
+  }
+  loginArgs(method) { return [...this.args, ...(Array.isArray(method.args) ? method.args : [])]; }
+
+  /** Start the agent again and return to the conversation. */
+  async restart() {
+    if (this.busy) throw new Error("Wait for the agent to finish, or stop it first");
+    const { sessionId, cwd } = this;
+    const [model, effort, mode] = ["model", "thought_level", "mode"].map((category) => this.option(category)?.currentValue);
+    this.#restarting = true;
+    try {
+      this.#peer.onClose = () => {};
+      await this.#stopAgent();
+      this.#stderr = "";
+      await this.start();
+      if (sessionId === null) return;
+      await this.open({ sessionId: this.items.some((item) => item.type === "user") ? sessionId : null, cwd });
+      await this.configure({ model, effort, mode }).catch((error) => this.notice(error.message, "error"));
+    } finally {
+      this.#restarting = false;
+    }
+    this.#drain();
   }
 
   /** For requests this class has no opinion about (listing, authentication, extensions). */
@@ -313,7 +364,7 @@ export class AcpSession extends EventEmitter {
   }
 
   #drain() {
-    if (this.busy || this.closed || this.sessionId === null || this.#opening) return;
+    if (this.busy || this.closed || this.sessionId === null || this.#opening || this.#restarting) return;
     const prompt = this.queue.shift();
     if (!prompt) return;
     this.emit("queue", "remove", prompt);
@@ -349,7 +400,7 @@ export class AcpSession extends EventEmitter {
     if (this.state.plan?.changed) this.#planMessage();
     this.#turn = null;
     if (cancelled) this.notice("Stopped.");
-    else if (error && !this.#closing) this.notice(error.code === -32000 && !this.closed ? `${error.message}. Sign in with ${this.agentName} itself, then try again.` : error.message, "error");
+    else if (error && !this.#closing) this.notice(error.code === -32000 && !this.closed ? `${error.message}. ${this.signInHint}` : error.message, "error");
     else if (stopReason === "refusal") this.notice("The agent refused to continue.", "error");
     else if (stopReason === "max_tokens") this.notice("Stopped: the model reached its output limit.", "error");
     else if (stopReason === "max_turn_requests") this.notice("Stopped: the turn reached its request limit.", "error");

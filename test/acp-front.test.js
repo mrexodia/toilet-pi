@@ -46,6 +46,15 @@ async function fixture(t) {
   return { editor, sessionId, seen, until, web, prompt: (text) => editor.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] }) };
 }
 
+test("an editor is not offered sign-ins that need the agent's own command", async (t) => {
+  process.env.FAKE_LOGIN = "never-created";
+  const toFront = new PassThrough(), fromFront = new PassThrough();
+  const front = new EditorFront({ input: toFront, output: fromFront, agent: { name: "fake", command: process.execPath, args: [agent], cwd: process.cwd() }, settings: {}, hub: null, log: () => {} });
+  t.after(async () => { delete process.env.FAKE_LOGIN; await front.stop(0); });
+  const { authMethods } = await new RpcPeer(fromFront, toFront).request("initialize", { protocolVersion: 1, clientCapabilities: { auth: { terminal: true } } });
+  assert.deepEqual(authMethods.map((method) => method.id), ["browser", "stuck", "broken", "later"]);
+});
+
 test("a response is handled before the messages that arrive with it", async () => {
   const input = new PassThrough();
   const peer = new RpcPeer(input, new PassThrough());

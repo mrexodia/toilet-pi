@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { inflateSync } from "node:zlib";
@@ -8,7 +11,8 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { AcpSession } from "../acp/session.js";
 import { describeTool } from "../acp/tools.js";
 import { bmpToPng, clipboardImage, imageType } from "../acp/images.js";
-import { ChatUi, findFd } from "../acp/tui.js";
+import { parseAcpArgs } from "../acp/main.js";
+import { ChatUi, findFd, runTui } from "../acp/tui.js";
 import { duration, itemView, PermissionPrompt, spread } from "../acp/tui-parts.js";
 
 const agent = fileURLToPath(new URL("./fixtures/acp-agent.js", import.meta.url));
@@ -28,6 +32,15 @@ class FakeTerminal {
   moveBy() {} hideCursor() {} showCursor() {} clearLine() {} clearFromCursor() {} clearScreen() {} setProgress() {} setProgramStatus() {}
 }
 
+/** Waits until the terminal has shown something. */
+async function onScreen(terminal, text) {
+  for (let i = 0; i < 300; i++) {
+    if (plain(terminal.output).includes(text)) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail(`Not on screen: ${text}\n${plain(terminal.output).slice(-1500)}`);
+}
+
 async function fixture(t, options = {}) {
   const terminal = new FakeTerminal();
   const ui = new ChatUi({ agentName: "fake", cwd: process.cwd(), terminal, ...options });
@@ -41,13 +54,7 @@ async function fixture(t, options = {}) {
   return {
     ui, session, terminal, type,
     send: (text) => { type(text); terminal.input("\r"); },
-    async sees(text) {
-      for (let i = 0; i < 200; i++) {
-        if (plain(terminal.output).includes(text)) return;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-      assert.fail(`Not on screen: ${text}\n${plain(terminal.output).slice(-1500)}`);
-    },
+    sees: (text) => onScreen(terminal, text),
     clear: () => { terminal.output = ""; },
   };
 }
@@ -177,6 +184,90 @@ test("clipboard bitmaps become PNGs", async () => {
   assert.equal(imageType(Buffer.from(image.data, "base64")), "image/png");
   assert.equal(await clipboardImage({ getImage: async () => null }), null);
   await assert.rejects(clipboardImage({ getImage: async () => Buffer.from("plain text here") }), /not supported/);
+});
+
+/** The whole command with an agent nobody has signed in to. */
+function signedOut(t, env = {}) {
+  const dir = mkdtempSync(path.join(tmpdir(), "toilet-acp-login-"));
+  const login = path.join(dir, "signed-in");
+  Object.assign(process.env, { FAKE_LOGIN: login }, env);
+  t.after(() => {
+    for (const name of ["FAKE_LOGIN", ...Object.keys(env)]) delete process.env[name];
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const terminal = new FakeTerminal();
+  const done = runTui({ ...parseAcpArgs(["--no-hub", "--", process.execPath, agent]) }, terminal);
+  done.catch(() => {});
+  return {
+    done, login, terminal,
+    sees: (text) => onScreen(terminal, text),
+    /** Forget the screen, then press these keys. */
+    press: (...keys) => { terminal.output = ""; for (const key of keys) terminal.input(key); },
+  };
+}
+const DOWN = "\x1b[B", ESC = "\x1b", ENTER = "\r";
+
+test("a signed-out agent asks how to sign in before the chat starts", async (t) => {
+  const { done, terminal, press, sees } = signedOut(t);
+  await sees("Sign in to");
+  await sees("Terminal");
+  assert.equal(plain(terminal.output).includes("From the future"), false, "unknown kinds are left out");
+  press(DOWN, ENTER);
+  await sees('Waiting for "Stuck"');
+  press(ESC);
+  await sees("Sign in to");
+  press(DOWN, DOWN, ENTER);
+  await sees("No browser is available here");
+  await sees("Sign in to");
+  press(ENTER);
+  await sees("ALPHA · LOW");
+  press(..."echo hi", ENTER);
+  await sees("You said: hi");
+  press(..."/quit", ENTER);
+  assert.equal(await done, 0);
+});
+
+test("leaving the sign-in ends the command and says why", async (t) => {
+  const { done, press, sees } = signedOut(t);
+  await sees("Sign in to");
+  press(ESC);
+  await assert.rejects(done, /is not signed in/);
+});
+
+test("/login in the terminal restarts the agent and returns to the conversation", async (t) => {
+  const { done, login, press, sees } = signedOut(t);
+  await sees("Sign in to");
+  press(ENTER);
+  await sees("ALPHA · LOW");
+  press(..."/model", ENTER);
+  await sees("Choose the model");
+  press(DOWN, ENTER);
+  await sees("BETA · LOW");
+  rmSync(login);
+  press(..."echo one", ENTER);
+  await sees("Authentication required. Type /login in the terminal to sign in");
+  press(..."/login", ENTER);
+  await sees("Sign in to");
+  press(DOWN, DOWN, DOWN, ENTER);
+  await sees("Signed in");
+  await sees("earlier question");
+  await sees("BETA · LOW");
+  press(..."echo two", ENTER);
+  await sees("You said: two");
+  press(..."/quit", ENTER);
+  assert.equal(await done, 0);
+});
+
+test("a failed terminal sign-in can be tried another way", async (t) => {
+  const { done, press, sees } = signedOut(t, { FAKE_LOGIN_FAILS: "1" });
+  await sees("Sign in to");
+  press(DOWN, DOWN, DOWN, ENTER);
+  await sees("The sign-in did not finish");
+  await sees("Sign in to");
+  press(ENTER);
+  await sees("ALPHA · LOW");
+  press(..."/quit", ENTER);
+  assert.equal(await done, 0);
 });
 
 test("Ctrl+C clears the input first and needs a second press to quit", async (t) => {
