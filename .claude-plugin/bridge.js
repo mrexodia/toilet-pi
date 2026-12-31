@@ -20,7 +20,7 @@ import { chmodSync, unlinkSync, watch } from "node:fs";
 import { createServer } from "node:net";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
-import { buildHistoryPage } from "../history-page.js";
+import { buildEarlierPage, buildHistoryPage } from "../history-page.js";
 import { createRunnerConnection } from "../runner-socket.js";
 import { buildConnectUrl, parseToiletPiInput, readToiletPiConfig, redactUrlTokens } from "../toilet-pi-config.js";
 import { endpoint, endpointIsFile, ensureRunDir, ipcSecret, isClaudeCode, isValidSessionId, parentOf, sessionEndpoint, verifyIpcAuth, windowsParentOf } from "./ipc.js";
@@ -933,7 +933,7 @@ export class Bridge {
 		this.#send({
 			type: "hello",
 			role: "interactive",
-			capabilities: ["input_tracking_v1", "history_v1", "agent_settled_v1"],
+			capabilities: ["input_tracking_v1", "history_v1", "history_before_v1", "agent_settled_v1"],
 			hostId: this.#hostId,
 			hostname: hostname(),
 			launchRequestId: null,
@@ -950,11 +950,16 @@ export class Bridge {
 			streamingText: null,
 			streamingThinkingText: null,
 			history: this.#transcript.messages.slice(-HELLO_MESSAGES),
+			...(this.#transcript.dropped || this.#transcript.messages.length > HELLO_MESSAGES ? { historyPartial: true } : {}),
 			updatedAt: Date.now(),
 		});
 	}
 
-	#historyPage(since, last) {
+	#historyPage({ since, before, last }) {
+		if (before !== undefined) {
+			const { messages, dropped } = this.#transcript;
+			return buildEarlierPage(messages, { complete: !dropped, leafId: messages.at(-1)?.entryId ?? null, before, last });
+		}
 		const rows = this.#transcript.messages.flatMap((message) => message.entryId === undefined ? [] : [{
 			type: "message",
 			id: message.entryId,
@@ -986,7 +991,11 @@ export class Bridge {
 						return await this.#dispatch(message.inputId, String(message.text ?? ""), String(message.mode ?? "prompt"));
 					case "history":
 						await this.#pull();
-						return reply({ history: this.#historyPage(typeof message.since === "string" ? message.since : undefined, typeof message.last === "number" ? message.last : 100) });
+						return reply({ history: this.#historyPage({
+							since: typeof message.since === "string" ? message.since : undefined,
+							before: typeof message.before === "string" ? message.before : undefined,
+							last: typeof message.last === "number" ? message.last : 100,
+						}) });
 					case "abort":
 						reply({ status: "requested" });
 						return await this.#abort();

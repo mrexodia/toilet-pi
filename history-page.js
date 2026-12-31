@@ -163,9 +163,10 @@ export function buildHistoryPage(entries, { source = "runtime-branch", complete 
 
 /**
  * The messages right before `before`, for a reader that has the rest. Takes messages in the form of the hello, and
- * keeps thinking and tool arguments: they continue what the reader already shows.
+ * keeps thinking and tool arguments: they continue what the reader already shows. `complete: false` says that the
+ * source itself does not go back to the start of the session.
  */
-export function buildEarlierPage(messages, { source = "runtime-branch", leafId = null, before, last = 100 } = {}) {
+export function buildEarlierPage(messages, { source = "runtime-branch", complete = true, leafId = null, before, last = 100 } = {}) {
   if (!Number.isInteger(last) || last < 1 || last > 1000) throw new Error("Invalid history limit");
   const end = messages.findIndex((message) => message.entryId === before);
   if (end < 0) throw Object.assign(new Error("The session no longer has that message"), { code: "cursor_not_found" });
@@ -187,7 +188,7 @@ export function buildEarlierPage(messages, { source = "runtime-branch", leafId =
   }
   page.reverse();
   const hasMore = end > page.length;
-  return { source, sanitized: true, complete: !hasMore && !truncated, truncated, leafId, nextCursor: null, hasMore, messages: page };
+  return { source, sanitized: true, complete: complete && !hasMore && !truncated, truncated, leafId, nextCursor: null, hasMore, messages: page };
 }
 
 /** Pi restores its persisted leaf to the last entry. An in-memory navigation

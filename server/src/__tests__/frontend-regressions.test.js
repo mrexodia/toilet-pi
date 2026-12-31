@@ -75,13 +75,30 @@ describe('earlier messages', () => {
       snapshot([message(6), message(7)], { historyTrimmed: true, earlierHistory: true })
       expect(texts(w)).toEqual(['m3', 'm4', 'm5', 'm6', 'm7'])
       click()
-      answer({ success: true, data: { history: { hasMore: false, messages: [message(1), message(2)] } } })
+      answer({ success: true, data: { history: { hasMore: false, complete: true, messages: [message(1), message(2)] } } })
       expect(texts(w)).toHaveLength(7)
       expect(button(w)).toEqual([])
       expect(w.document.querySelector('.history-trimmed')).toBeNull()
       // An agent that restarted has other IDs: start over.
       snapshot([{ ...message(1), entryId: 'other' }])
       expect(texts(w)).toEqual(['other'])
+    } finally { dom.window.close() }
+  })
+
+  it('never show a message twice, and keep the note when the session itself starts later', () => {
+    const { dom, w, snapshot, answer, click } = open([
+      { role: 'user', text: 'without an ID' }, { ...message(9), entryId: 'toilet-pi-notice' }, message(5), message(4)])
+    try {
+      click()
+      expect(w.__sent.findLast(m => m.operation === 'history').before).toBe('m5')
+      const first = { entryId: 'm3', role: 'user', text: 'without an ID' }
+      answer({ success: true, data: { history: { hasMore: false, complete: false, truncated: false, messages: [message(2), first, message(4)] } } })
+      expect(texts(w)).toEqual(['m2', 'm3', 'm5', 'm4'])
+      expect(button(w)).toEqual([])
+      expect(w.document.querySelector('.history-trimmed')).not.toBeNull()
+      snapshot([message(5), message(4)], { historyTrimmed: true, earlierHistory: true })
+      expect(texts(w)).toEqual(['m2', 'm3', 'm5', 'm4'])
+      expect(button(w)).toEqual([])
     } finally { dom.window.close() }
   })
 

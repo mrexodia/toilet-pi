@@ -134,6 +134,47 @@ test("visible background completions are mirrored on connection and live without
   assert.deepEqual(live(), [{ ...expected, timestamp: 456 }]);
 });
 
+test("earlier messages are paged from the whole branch, by stored entry or by the ID a live message had", async (t) => {
+  process.env.TOILET_PI_HISTORY_BYTES = "1024";
+  t.after(() => { delete process.env.TOILET_PI_HISTORY_BYTES; });
+  const branch = Array.from({ length: 30 }, (_, i) => ({ type: "message", id: `e${i}`, message: i % 2
+    ? { role: "toolResult", toolCallId: `call-${i}`, toolName: "read", content: [{ type: "text", text: `result ${i}` }], timestamp: 1000 + i }
+    : { role: "assistant", stopReason: "toolUse", timestamp: 1000 + i, content: [{ type: "thinking", thinking: `thought ${i}` }, { type: "toolCall", id: `call-${i + 1}`, name: "read", arguments: { path: `file-${i}` } }] } }));
+  const { state, start, messageEnd } = await fixture(t, { branch });
+  await start();
+  await until(() => state.messages.some((m) => m.type === "hello"));
+  const hello = state.messages.find((m) => m.type === "hello");
+  assert.ok(hello.capabilities.includes("history_before_v1"));
+  assert.equal(hello.historyPartial, true);
+  assert.ok(hello.history.length > 0 && hello.history.length < 30);
+  const ask = async (fields) => {
+    const requestId = randomUUID();
+    state.connections[0].send(JSON.stringify({ type: "control_command", operation: "history", requestId, sessionGuid: "stable-session", ...fields }));
+    await until(() => state.messages.some((m) => m.requestId === requestId));
+    return state.messages.find((m) => m.requestId === requestId);
+  };
+  let held = hello.history;
+  for (let more = true; more;) {
+    const { data } = await ask({ before: held[0].entryId, last: 7 });
+    held = [...data.history.messages, ...held];
+    more = data.history.hasMore;
+  }
+  assert.deepEqual(held.map((m) => m.entryId), branch.map((entry) => entry.id));
+  assert.equal(held[0].thinkingText, "thought 0");
+  assert.deepEqual(held[1].args, { path: "file-0" });
+  // Its event comes before Pi stores the message.
+  const live = { role: "toolResult", toolCallId: "long".repeat(60), toolName: "read", content: [{ type: "text", text: "live" }], timestamp: 5000 };
+  await messageEnd(live);
+  branch.push({ type: "message", id: "stored", message: live });
+  await until(() => state.messages.some((m) => m.event?.type === "message"));
+  const { entryId } = state.messages.find((m) => m.event?.type === "message").event.message;
+  assert.ok(entryId.length <= 128);
+  assert.deepEqual((await ask({ before: entryId, last: 2 })).data.history.messages.map((m) => m.entryId), ["e28", "e29"]);
+  assert.equal((await ask({ before: "gone" })).error.code, "cursor_not_found");
+  // Unchanged for the CLI and older servers.
+  assert.deepEqual((await ask({ since: "e27", last: 1 })).data.history.messages.map((m) => m.entryId), ["e28"]);
+});
+
 test("extension reconnects through transient DNS failure, restores its identity, and does not replay inputs", async (t) => {
   const { state, start } = await fixture(t);
   await start();

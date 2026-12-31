@@ -23,7 +23,7 @@ import {
 	watchEvents,
 } from "@earendil-works/pi-durable";
 import WebSocket from "ws";
-import { buildHistoryPage } from "../../history-page.js";
+import { buildEarlierPage, buildHistoryPage } from "../../history-page.js";
 import { createModelController } from "../../model-control.js";
 import { buildConnectUrl, parseToiletPiInput, readToiletPiConfig, redactUrlTokens } from "../../toilet-pi-config.js";
 import type { Agent } from "./host.ts";
@@ -348,14 +348,33 @@ export class Runner {
 		return out.reverse();
 	}
 
-	async #history(limit: number): Promise<SanitizedMessage[]> {
-		const entries = await this.#entries(limit);
+	async #history(limit: number): Promise<{ history: SanitizedMessage[]; historyPartial?: true }> {
+		const entries = await this.#entries(limit + 1);
 		const history: SanitizedMessage[] = [];
-		for (const entry of entries) {
+		for (const entry of entries.slice(-limit)) {
 			const message = sanitize(entry, this.#tools);
 			if (message !== null) history.push({ ...message, entryId: String(entry.id) });
 		}
-		return history;
+		return { history, ...(entries.length > limit ? { historyPartial: true } : {}) };
+	}
+
+	/** Reads back from the newest entry until there is one message more than asked for before `before`. */
+	async #earlierPage(before: string, last: number): Promise<Record<string, unknown>> {
+		const messages: SanitizedMessage[] = [];
+		let cursor: Cursor | undefined;
+		let earlier = -1;
+		do {
+			const page = await this.#agent.root.entries({}, 256, cursor, context);
+			cursor = page.next;
+			for (const entry of page.items) {
+				const message = sanitize(entry, this.#tools);
+				if (message === null) continue;
+				messages.push({ ...message, entryId: String(entry.id) });
+				if (earlier >= 0 || String(entry.id) === before) earlier++;
+			}
+		} while (cursor !== undefined && earlier <= last);
+		messages.reverse();
+		return buildEarlierPage(messages, { leafId: (messages.at(-1)?.entryId as string | undefined) ?? null, before, last });
 	}
 
 	async #historyPage(since: string | undefined, last: number): Promise<Record<string, unknown>> {
@@ -401,7 +420,7 @@ export class Runner {
 		this.#send({
 			type: "hello",
 			role: "interactive",
-			capabilities: ["model_control_v1", "input_tracking_v1", "history_v1", "agent_settled_v1", ...(this.#launchEnabled ? ["launch_new_v1"] : [])],
+			capabilities: ["model_control_v1", "input_tracking_v1", "history_v1", "history_before_v1", "agent_settled_v1", ...(this.#launchEnabled ? ["launch_new_v1"] : [])],
 			configuration: this.#controller?.configuration(),
 			hostId: process.env.TOILET_PI_HOST_ID || hostname(),
 			hostname: hostname(),
@@ -417,7 +436,7 @@ export class Runner {
 			busy: this.#busy,
 			streamingText: this.#busy ? this.#partial.text : null,
 			streamingThinkingText: this.#busy ? this.#partial.thinking : null,
-			history,
+			...history,
 			updatedAt: Date.now(),
 		});
 	}
@@ -447,6 +466,9 @@ export class Runner {
 						await this.#dispatch(String(message.inputId), String(message.text ?? ""), String(message.mode ?? "prompt"));
 						return;
 					case "history":
+						if (typeof message.before === "string") {
+							return reply({ history: await this.#earlierPage(message.before, typeof message.last === "number" ? message.last : 100) });
+						}
 						return reply({ history: await this.#historyPage(typeof message.since === "string" ? message.since : undefined, typeof message.last === "number" ? message.last : 100) });
 					case "abort":
 						reply({ status: "requested" });

@@ -4,7 +4,7 @@ import { createBackgroundLauncher } from "./background-launcher.js";
 import { supportsSettlementVersion } from "./settlement-version.js";
 import { createModelController } from "./model-control.js";
 import { createInputTracker } from "./input-tracker.js";
-import { buildHistoryPage, messageFromEntry, transcriptMessage } from "./history-page.js";
+import { buildEarlierPage, buildHistoryPage, messageFromEntry, transcriptMessage } from "./history-page.js";
 import { createRunnerConnection } from "./runner-socket.js";
 import { detectRunnerRuntime } from "./runner-runtime.js";
 import { WebSocket } from "ws";
@@ -60,6 +60,7 @@ interface ServerMessage {
   runtime?: "pi" | "omp";
   mode?: "prompt" | "steer" | "followUp";
   since?: string;
+  before?: string;
   last?: number;
   requestId?: string;
   sessionGuid?: string;
@@ -103,7 +104,7 @@ interface ToolCallInfo {
   durationMs?: number;
 }
 
-type SanitizedMessage = WebMessage | WebToolResultMessage;
+type SanitizedMessage = (WebMessage | WebToolResultMessage) & { entryId?: string };
 
 export default function (pi: ExtensionAPI) {
   let ctx: ExtensionContext | null = null;
@@ -449,7 +450,8 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  function buildHistory(context: ExtensionContext) {
+  /** The whole branch as the web shows it. */
+  function buildMessages(context: ExtensionContext) {
     const branch = context.sessionManager.getBranch();
     const history: SanitizedMessage[] = [];
     const toolCalls = new Map<string, ToolCallInfo>();
@@ -460,15 +462,20 @@ export default function (pi: ExtensionAPI) {
         toolCalls.set(toolCall.toolCallId, toolCall);
       }
       const message = sanitizeMessage(raw, toolCalls);
-      if (message) history.push(message);
+      if (message) history.push({ ...message, ...(entry.id ? { entryId: entry.id } : {}) });
     }
+    return history;
+  }
+
+  function buildHistory(context: ExtensionContext) {
+    const history = buildMessages(context);
     const limited = limitHistoryByBytes(history, MAX_SERVER_HISTORY_BYTES);
     if (limited.length < history.length) {
       log(
         `Mirroring the newest ${limited.length} of ${history.length} history entries to stay below ${MAX_SERVER_HISTORY_BYTES} bytes`,
       );
     }
-    return limited;
+    return { history: limited, ...(limited.length < history.length ? { historyPartial: true } : {}) };
   }
 
   function getSessionUpdatedAt(context: ExtensionContext) {
@@ -556,7 +563,7 @@ export default function (pi: ExtensionAPI) {
     send({
       type: "hello",
       role: ROLE,
-      capabilities: ["model_control_v1", "input_tracking_v1", "history_v1", ...(supportsSettlement ? ["agent_settled_v1"] : []), ...(launchEnabled ? ["launch_new_v1"] : [])],
+      capabilities: ["model_control_v1", "input_tracking_v1", "history_v1", "history_before_v1", ...(supportsSettlement ? ["agent_settled_v1"] : []), ...(launchEnabled ? ["launch_new_v1"] : [])],
       configuration: modelController.configuration(),
       hostId: HOST_ID,
       hostname: os.hostname(),
@@ -572,7 +579,7 @@ export default function (pi: ExtensionAPI) {
       busy: !ctx.isIdle(),
       streamingText: lastStreamText,
       streamingThinkingText: lastThinkingText,
-      history: buildHistory(ctx),
+      ...buildHistory(ctx),
       updatedAt: getSessionUpdatedAt(ctx),
     });
   }
@@ -726,7 +733,13 @@ export default function (pi: ExtensionAPI) {
         if (message.operation === "send") { inputTracker.dispatch(message); return; }
         if (message.operation === "history") {
           const entries = ctx.sessionManager.getBranch();
-          reply({ history: buildHistoryPage(entries, { source: "runtime-branch", leafId: ctx.sessionManager.getLeafId?.() ?? entries.at(-1)?.id ?? null,
+          const leafId = ctx.sessionManager.getLeafId?.() ?? entries.at(-1)?.id ?? null;
+          if (message.before) {
+            const before = entries.find((entry: any) => entry.id === message.before || liveEntryId(entry.message) === message.before)?.id;
+            reply({ history: buildEarlierPage(buildMessages(ctx), { leafId, before, last: message.last ?? 100 }) });
+            return;
+          }
+          reply({ history: buildHistoryPage(entries, { source: "runtime-branch", leafId,
             since: message.since, last: message.last ?? 100 }) });
           return;
         }
@@ -1301,6 +1314,7 @@ export default function (pi: ExtensionAPI) {
           }
         }
       }
+      message.entryId = liveEntryId(event.message);
       emitSessionEvent({ type: "message", message });
       if (message.role === "toolResult" && message.toolCallId) {
         pendingToolCalls.delete(message.toolCallId);
@@ -1478,6 +1492,13 @@ export default function (pi: ExtensionAPI) {
       }
     },
   });
+}
+
+/** Pi stores a message after its event, so its entry ID is not known yet. This one can be found again in the branch.
+ * The server takes at most 128 characters. */
+function liveEntryId(message: any): string | undefined {
+  if (!["user", "assistant", "toolResult"].includes(message?.role) || !Number.isFinite(message.timestamp)) return undefined;
+  return `live:${message.timestamp}:${message.role}:${message.toolCallId ?? ""}`.slice(0, 128);
 }
 
 function sanitizeMessage(

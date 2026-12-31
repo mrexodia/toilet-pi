@@ -710,6 +710,43 @@ test("a session is named by /rename, else by the title Claude Code generates", a
 	});
 });
 
+test("earlier messages than the hello's are paged, and a limited transcript is not called complete", async () => {
+	for (const count of [650, 5200]) await withTempDir("tp-bridge-earlier-", async (dir) => {
+		const overrides = { TOILET_PI_CLAUDE_RUN_DIR: dir, CLAUDE_CONFIG_DIR: dir, TOILET_PI_CLAUDE_CONNECT_URL: "ws://127.0.0.1:9/ws?token=abc", CLAUDE_CODE_SESSION_ID: undefined };
+		const previous = Object.fromEntries(Object.keys(overrides).map((key) => [key, process.env[key]]));
+		const setEnv = (values) => { for (const [key, value] of Object.entries(values)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } };
+		setEnv(overrides);
+		const ws = makeMockSocket();
+		const bridge = new Bridge({ mcp: makeMockMcp(), createSocket: () => ws, exitOnStop: false });
+		try {
+			const projDir = join(dir, "projects", "-demo");
+			mkdirSync(projDir, { recursive: true });
+			const file = join(projDir, "sess-long.jsonl");
+			writeFileSync(file, Array.from({ length: count }, (_, i) => `${JSON.stringify({ type: "user", uuid: `u${i}`, timestamp: new Date(i).toISOString(), message: { role: "user", content: `text ${i}` } })}\n`).join(""));
+			await bridge.onHook({ hook_event_name: "SessionStart", session_id: "sess-long", transcript_path: file });
+			ws.emit("open");
+			const hello = ws.sent.find((m) => m.type === "hello");
+			assert.equal(hello.historyPartial, true);
+			assert.ok(hello.capabilities.includes("history_before_v1"));
+			let held = hello.history;
+			let page;
+			do {
+				const requestId = `r-${held.length}`;
+				ws.emit("message", JSON.stringify({ type: "control_command", requestId, sessionGuid: "sess-long", operation: "history", before: held[0].entryId, last: 1000 }));
+				for (let i = 0; i < 100 && !ws.sent.some((m) => m.requestId === requestId); i++) await new Promise((r) => setTimeout(r, 10));
+				page = ws.sent.find((m) => m.requestId === requestId).data.history;
+				held = [...page.messages, ...held];
+			} while (page.hasMore);
+			const kept = Math.min(count, 5000);
+			assert.deepEqual(held.map((m) => m.text), Array.from({ length: kept }, (_, i) => `text ${count - kept + i}`));
+			assert.equal(page.complete, count === kept);
+		} finally {
+			await bridge.stop();
+			setEnv(previous);
+		}
+	});
+});
+
 test("Bridge permission prompts: parallel same-tool PostToolUse, multi-prompt bare yes, TOCTOU, dynamic fence, inputId validation", async () => {
 	await withTempDir("tp-bridge-perm-", async (dir) => {
 		const prevRunDir = process.env.TOILET_PI_CLAUDE_RUN_DIR;

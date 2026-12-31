@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { historyPageBudget } from "../../history-page.js";
+import { buildEarlierPage, historyPageBudget } from "../../history-page.js";
 
 export const MAX_TEXT_BYTES = 50 * 1024;
 export const MAX_HISTORY_BYTES = 4 * 1024 * 1024;
@@ -310,7 +310,13 @@ export function sanitizeOpenCodeHistory(messages, maxBytes = MAX_HISTORY_BYTES) 
   return capHistoryRows(messages.flatMap(sanitizeOpenCodeMessage), maxBytes);
 }
 
-export function readHistoryPage(messages, { since, last = 100 }) {
+export function readHistoryPage(messages, { since, before, last = 100 }) {
+  if (before !== undefined) {
+    const rows = messages.flatMap(sanitizeOpenCodeMessage);
+    // The active context starts at the last compaction; the plugin API has nothing older.
+    const complete = !messages.some((message) => message?.type === "compaction");
+    return buildEarlierPage(rows, { complete, leafId: rows.at(-1)?.entryId ?? null, before, last });
+  }
   if (!Number.isInteger(last) || last < 1 || last > 1000) throw new Error("Invalid history limit");
   const rows = messages.flatMap(projectMessage);
   let start = Math.max(0, rows.length - last);

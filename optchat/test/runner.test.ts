@@ -127,3 +127,44 @@ for (const busy of [true, false]) {
 		}
 	});
 }
+
+test("the web pages earlier messages than the hello has", async (t) => {
+	const home = await mkdtemp(join(tmpdir(), "optchat-runner-"));
+	const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+	await once(server, "listening");
+	const harness = await Harness.open(new MemoryStorage(), { models: createModels(), registry: createRegistry() }, context);
+	let runner: Runner | undefined;
+	t.after(async () => {
+		await runner?.stop();
+		for (const client of server.clients) client.terminate();
+		await new Promise((resolve) => server.close(resolve));
+		await harness.close(context);
+		await rm(home, { recursive: true, force: true });
+	});
+	await mkdir(join(home, ".optchat"));
+	const root = await harness.root(context);
+	for (let i = 0; i < 700; i++) {
+		await root.submit({ type: "write", entry: { kind: "test.input", model: [{ role: "user", content: `text ${i}`, timestamp: i + 1 }] } } as any, context);
+	}
+	const connected = once(server, "connection");
+	const agent = { home, harness, root, optchat: { busy: async () => false }, modelRuntime: { getModel: () => undefined } } as unknown as Agent;
+	runner = new Runner({ agent, connectUrl: `ws://127.0.0.1:${(server.address() as AddressInfo).port}/connect?token=test`, log: () => {} });
+	await runner.start();
+	const [socket] = await connected;
+	const messages: any[] = [];
+	socket.on("message", (data: unknown) => messages.push(JSON.parse(String(data))));
+	await until(() => messages.some((m) => m.type === "hello"));
+	const hello = messages.find((m) => m.type === "hello");
+	assert.equal(hello.historyPartial, true);
+	assert.ok(hello.capabilities.includes("history_before_v1"));
+	let held = hello.history;
+	for (let more = true; more;) {
+		const requestId = `r-${held.length}`;
+		socket.send(JSON.stringify({ type: "control_command", operation: "history", requestId, sessionGuid: runner.sessionGuid, before: held[0].entryId, last: 150 }));
+		await until(() => messages.some((m) => m.requestId === requestId));
+		const { history } = messages.find((m) => m.requestId === requestId).data;
+		held = [...history.messages, ...held];
+		more = history.hasMore;
+	}
+	assert.deepEqual(held.map((m: any) => m.text), Array.from({ length: 700 }, (_, i) => `text ${i}`));
+});

@@ -21,7 +21,6 @@ import {
   readHistoryPage,
   sanitizeRow,
   sanitizeStructuredData,
-  sanitizeOpenCodeHistory,
   sanitizeOpenCodeMessage,
 } from "./history.js";
 
@@ -452,12 +451,6 @@ class SessionBridge {
     return this.session;
   }
 
-  async history() {
-    return sanitizeOpenCodeHistory(
-      await this.context.session.context({ sessionID: this.sessionID }),
-    );
-  }
-
   async sendHello(socket = this.socket) {
     if (!socket || this.socket !== socket || this.stopped) return;
     const session = await this.refreshSession();
@@ -485,8 +478,9 @@ class SessionBridge {
     for (const id of beforeList) {
       if (!listedIds.has(id)) this.permissions.delete(id);
     }
-    const history = await this.history();
+    const messages = await this.context.session.context({ sessionID: this.sessionID });
     if (this.socket !== socket || this.stopped) return;
+    const history = messages.flatMap(sanitizeOpenCodeMessage);
     for (const request of this.permissions.values()) {
       history.push(this.permissionMessage(request));
     }
@@ -499,6 +493,7 @@ class SessionBridge {
         "model_control_v1",
         "input_tracking_v1",
         "history_v1",
+        "history_before_v1",
         "agent_settled_v1",
         ...(this.adapter.launchEnabled ? ["launch_new_v1"] : []),
       ],
@@ -518,6 +513,7 @@ class SessionBridge {
       streamingText: this.streaming ? this.streamText : null,
       streamingThinkingText: this.streaming ? this.streamThinking : null,
       history: boundedHistory,
+      ...(boundedHistory.length < history.length ? { historyPartial: true } : {}),
       updatedAt: session.time?.updated || Date.now(),
     });
     if (sent && this.socket === socket && !this.stopped) {

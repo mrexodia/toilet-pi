@@ -1406,13 +1406,13 @@ function renderHistoryTrimmedNote() {
 	return row;
 }
 
-/** The oldest message the running session can be asked about. */
+/** The oldest message the running session can be asked about: runners do not store their own `toilet-pi-` notices. */
 function oldestEntryId(session) {
-	return session.history.find((message) => message.entryId)?.entryId || null;
+	return session.history.find((message) => message.entryId && !message.entryId.startsWith("toilet-pi-"))?.entryId || null;
 }
 
 function canLoadEarlierMessages() {
-	return !!(currentSession.historyTrimmed && currentSession.earlierHistory && currentSession.owner && oldestEntryId(currentSession));
+	return !!(currentSession.historyTrimmed && currentSession.earlierHistory && !currentSession.earliestLoaded && currentSession.owner && oldestEntryId(currentSession));
 }
 
 function renderLoadEarlier() {
@@ -1444,11 +1444,18 @@ function receiveEarlierMessages(message) {
 	if (!message.success || !page) {
 		showNotice(message.error?.message || "Could not load earlier messages", "error");
 	} else if (oldestEntryId(currentSession) === before) {
-		const count = page.messages.length;
-		currentSession.history = [...page.messages, ...currentSession.history];
-		currentSession.historyTrimmed = page.hasMore;
+		// The page has everything before that message, including rows above it that came without an ID. A runner may
+		// also store messages in another order than it sent them.
+		const index = currentSession.history.findIndex((entry) => entry.entryId === before);
+		const rest = currentSession.history.slice(index);
+		const held = new Set(rest.map((entry) => entry.entryId).filter(Boolean));
+		const earlier = page.messages.filter((entry) => !held.has(entry.entryId));
+		const count = earlier.length - index;
+		currentSession.history = [...earlier, ...rest];
+		currentSession.earliestLoaded = !page.hasMore;
+		currentSession.historyTrimmed = page.hasMore || (!page.complete && !page.truncated);
 		if (Number.isInteger(currentSession.liveTurnStartHistoryIndex)) currentSession.liveTurnStartHistoryIndex += count;
-		historyRenderLimit += count;
+		historyRenderLimit += Math.max(0, count);
 	}
 	const previousHeight = messagesEl.scrollHeight;
 	renderSession();
@@ -1464,6 +1471,7 @@ function keepEarlierMessages(previous, next) {
 	if (index > 0) {
 		next.history = [...previous.history.slice(0, index), ...next.history];
 		next.historyTrimmed = previous.historyTrimmed;
+		next.earliestLoaded = previous.earliestLoaded;
 	}
 	return next;
 }

@@ -447,6 +447,35 @@ test("CLI history pages the active context, omits tool details and reports text 
   assert.equal(socket.sent.at(-1).error.code, "cursor_not_found");
 });
 
+test("the web pages earlier messages with tool details, up to the last compaction", async (t) => {
+  const { bridge, socket, fixture } = await connectedFixture(t);
+  assert(socket.sent.find((message) => message.type === "hello").capabilities.includes("history_before_v1"));
+  const text = "x".repeat(40_000);
+  let rows = Array.from({ length: 150 }, (_, i) => ({ type: "user", id: `msg_${i}`, text: `${i} ${text}` }));
+  rows[1] = { type: "assistant", id: "msg_1", finish: "tool-calls", content: [{ type: "reasoning", text: "hm" }, { type: "tool", name: "read", id: "call", state: { status: "completed", input: { path: "a" }, content: [] } }] };
+  fixture.context.session.context = async () => rows;
+  await bridge.sendHello();
+  const hello = socket.sent.findLast((message) => message.type === "hello");
+  assert.equal(hello.historyPartial, true);
+  const load = async () => {
+    let held = hello.history;
+    let page;
+    do {
+      await bridge.handleServerMessage({ type: "control_command", operation: "history", sessionGuid: "ses_test", before: held[0].entryId, last: 200 });
+      page = socket.sent.at(-1).data.history;
+      held = [...page.messages, ...held];
+    } while (page.hasMore);
+    return { held, page };
+  };
+  const { held, page } = await load();
+  assert.deepEqual(held.map((row) => row.entryId), rows.flatMap((row) => row.id === "msg_1" ? ["msg_1", "msg_1:call"] : [row.id]));
+  assert.equal(held[1].thinkingText, "hm");
+  assert.deepEqual(held[2].args, { path: "a" });
+  assert.equal(page.complete, true);
+  rows = [{ type: "compaction", id: "msg_c", status: "completed", summary: "s" }, ...rows];
+  assert.equal((await load()).page.complete, false);
+});
+
 test("tool and manual shell completions publish command, output and duration exactly once", async (t) => {
   const { bridge, socket, fixture } = await connectedFixture(t);
   const data = { id: "call", assistantMessageID: "msg_step" };

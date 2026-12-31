@@ -204,6 +204,8 @@ export class Transcript {
 	constructor() {
 		/** @type {Array<Record<string, unknown>>} */
 		this.messages = [];
+		/** Whether the session has earlier messages than `messages`. */
+		this.dropped = false;
 		/** toolCallId → what the hub needs to label its result. */
 		this.tools = new Map();
 		this.model = null;
@@ -315,7 +317,9 @@ export class Transcript {
 	/** Keep a message for hello and history (the last 5000). */
 	remember(message) {
 		this.messages.push(message);
-		if (this.messages.length > 5000) this.messages.splice(0, this.messages.length - 5000);
+		if (this.messages.length <= 5000) return;
+		this.messages.splice(0, this.messages.length - 5000);
+		this.dropped = true;
 	}
 }
 

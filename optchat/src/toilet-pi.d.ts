@@ -60,6 +60,10 @@ declare module "*/toilet-pi-config.js" {
 }
 
 declare module "*/history-page.js" {
+	export function buildEarlierPage(
+		messages: Record<string, unknown>[],
+		options: { source?: string; complete?: boolean; leafId?: string | null; before: string; last?: number },
+	): ReturnType<typeof buildHistoryPage>;
 	export function buildHistoryPage(
 		entries: unknown[],
 		options?: { source?: string; complete?: boolean; leafId?: string | null; since?: string; last?: number },
