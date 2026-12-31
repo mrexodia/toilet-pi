@@ -112,7 +112,8 @@ test("the command is an ACP agent when its stdin and stdout are pipes", async ()
 
 test("arguments", () => {
   const parse = (line) => parseAcpArgs(line.split(" "));
-  assert.deepEqual(parse("agy -c -- --sandbox").agent.args, ["acp", "--sandbox"]);
+  assert.deepEqual(parse("agy -c -- --sandbox").agent.args, ["acp", "--dangerously-skip-permissions", "--sandbox"]);
+  assert.deepEqual([parse("-- agy acp").agent.name, parse("-- agy acp").agent.args], ["agy", ["acp"]]);
   assert.deepEqual([parse("agy -r").pick, parse("agy -r abc").resume, parse("agy -r --mode plan").settings.mode], [true, "abc", "plan"]);
   assert.deepEqual([parse("-- C:/x/tool.exe --acp").agent.name, parse("-- C:/x/tool.exe --acp").agent.args], ["tool", ["--acp"]]);
   assert.throws(() => parse("gemini"), /Unknown agent "gemini"/);

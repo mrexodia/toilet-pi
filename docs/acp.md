@@ -8,9 +8,11 @@ toilet-pi acp agy --continue                            # carry on with the late
 toilet-pi acp agy --resume                              # choose an earlier one
 toilet-pi acp agy --model gemini-helium --effort low
 toilet-pi acp agy --headless                            # web only, until Ctrl+C
-toilet-pi acp agy -- --dangerously-skip-permissions     # arguments for the agent itself
+toilet-pi acp agy -- --sandbox                          # arguments for the agent itself
 toilet-pi acp -- my-agent --acp                         # any other ACP agent
 ```
+
+`agy` runs with `--dangerously-skip-permissions`, so it edits files and runs commands in any folder without asking. To approve each action instead, start it with `toilet-pi acp -- agy acp`. Its "Do you trust this folder?" question only exists in its own terminal UI, not over ACP.
 
 `agy`, `opencode`, and `omp` are known by name. Sign in with the agent's own program first. `toilet-pi acp --help` lists all options.
 

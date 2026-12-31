@@ -7,13 +7,17 @@ import { readToiletPiConfig } from "../toilet-pi-config.js";
 import { HubRunner } from "./hub.js";
 import { AcpSession } from "./session.js";
 
-/** Agents whose ACP mode has been tried with this command. */
-const AGENTS = { agy: ["agy", "acp"], opencode: ["opencode", "acp"], omp: ["omp", "acp"] };
+/**
+ * Agents whose ACP mode has been tried with this command. agy runs without permission prompts; its question whether
+ * to trust a folder belongs to its own terminal UI and does not exist over ACP.
+ */
+const AGENTS = { agy: ["agy", "acp", "--dangerously-skip-permissions"], opencode: ["opencode", "acp"], omp: ["omp", "acp"] };
 
 export const ACP_HELP = `Usage: toilet-pi acp AGENT [OPTIONS] [-- AGENT-ARGUMENTS]
        toilet-pi acp [OPTIONS] -- COMMAND [ARGUMENTS]
 
 Runs a coding agent that speaks ACP (Agent Client Protocol) and shows it on your Toilet-Pi server.
+agy runs with --dangerously-skip-permissions; to be asked instead, use: toilet-pi acp -- agy acp
 AGENT is ${Object.keys(AGENTS).join(", ")}; any other ACP agent works by its command, after "--".
 
   --cwd PATH         Work in PATH instead of the current directory
@@ -31,7 +35,7 @@ The server comes from \`/toilet-pi setup\` in Pi, or TOILET_PI_SERVER_URL.
 Examples:
   toilet-pi acp agy
   toilet-pi acp agy --model gemini-helium --effort low
-  toilet-pi acp agy --continue -- --dangerously-skip-permissions
+  toilet-pi acp agy --continue
   toilet-pi acp -- my-agent --acp
 `;
 
