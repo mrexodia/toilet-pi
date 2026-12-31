@@ -4,21 +4,16 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { readToiletPiConfig } from "../toilet-pi-config.js";
+import { AGENTS } from "./agents.js";
 import { HubRunner } from "./hub.js";
 import { AcpSession } from "./session.js";
 
-/**
- * Agents whose ACP mode has been tried with this command. agy runs without permission prompts; its question whether
- * to trust a folder belongs to its own terminal UI and does not exist over ACP.
- */
-const AGENTS = { agy: ["agy", "acp", "--dangerously-skip-permissions"], opencode: ["opencode", "acp"], omp: ["omp", "acp"] };
-
-export const ACP_HELP = `Usage: toilet-pi acp AGENT [OPTIONS] [-- AGENT-ARGUMENTS]
+export const ACP_HELP = `Usage: toilet-pi AGENT [OPTIONS] [-- AGENT-ARGUMENTS]
        toilet-pi acp [OPTIONS] -- COMMAND [ARGUMENTS]
 
 Runs a coding agent that speaks ACP (Agent Client Protocol) and shows it on your Toilet-Pi server.
 agy runs with --dangerously-skip-permissions; to be asked instead, use: toilet-pi acp -- agy acp
-AGENT is ${Object.keys(AGENTS).join(", ")}; any other ACP agent works by its command, after "--".
+AGENT is ${Object.keys(AGENTS).join(", ")}; "acp" runs any other ACP agent by its command.
 
   --cwd PATH         Work in PATH instead of the current directory
   -c, --continue     Continue the latest conversation in this directory
@@ -33,15 +28,16 @@ In a terminal this opens a chat. Started by an editor (stdin and stdout piped) i
 The server comes from \`/toilet-pi setup\` in Pi, or TOILET_PI_SERVER_URL.
 
 Examples:
-  toilet-pi acp agy
-  toilet-pi acp agy --model gemini-helium --effort low
-  toilet-pi acp agy --continue
+  toilet-pi agy
+  toilet-pi agy --model gemini-helium --effort low
+  toilet-pi agy --continue
   toilet-pi acp -- my-agent --acp
 `;
 
 const usage = (message) => Object.assign(new Error(message), { exitCode: 2 });
 
-export function parseAcpArgs(argv) {
+/** `name` is the agent for `toilet-pi agy` and the like; without it, the command follows "--". */
+export function parseAcpArgs(argv, name = null) {
   const separator = argv.indexOf("--");
   const own = separator < 0 ? [...argv] : argv.slice(0, separator);
   const rest = separator < 0 ? [] : argv.slice(separator + 1);
@@ -65,26 +61,22 @@ export function parseAcpArgs(argv) {
     throw usage(error.message);
   }
   const { values, positionals } = parsed;
-  if (values.help || argv.length === 0) return { help: true };
-  const [name, ...extra] = positionals;
-  if (extra.length > 0) throw usage(`Unexpected argument: ${extra[0]}. Arguments for the agent go after "--".`);
-  let command, args, label;
-  if (name === undefined) {
-    if (rest.length === 0) throw usage(`Name an agent (${Object.keys(AGENTS).join(", ")}), or give its command after "--".`);
-    [command, ...args] = rest;
-    label = path.basename(command).replace(/\.(exe|cmd|bat|js)$/i, "");
-  } else {
-    if (!Object.hasOwn(AGENTS, name)) throw usage(`Unknown agent "${name}". Known: ${Object.keys(AGENTS).join(", ")}. For another one, give its ACP command: toilet-pi acp -- ${name} ...`);
-    [command, ...args] = [...AGENTS[name], ...rest];
-    label = name;
+  if (values.help || (name === null && argv.length === 0)) return { help: true };
+  const [extra] = positionals;
+  if (extra !== undefined) {
+    if (name !== null) throw usage(`Unexpected argument: ${extra}. Arguments for the agent go after "--".`);
+    throw usage(Object.hasOwn(AGENTS, extra) ? `Use: toilet-pi ${extra}` : `The agent's command goes after "--": toilet-pi acp -- ${extra} ...`);
   }
+  if (name === null && rest.length === 0) throw usage('Give the agent\'s command after "--".');
+  const [command, ...args] = name === null ? rest : [...AGENTS[name], ...rest];
+  const label = name ?? path.basename(command).replace(/\.(exe|cmd|bat|js)$/i, "");
   if ((values.continue ? 1 : 0) + (values.resume !== undefined || pick ? 1 : 0) > 1) throw usage("Use either --continue or --resume.");
   if (values.headless && values["no-hub"]) throw usage("--headless needs the Toilet-Pi server; drop --no-hub.");
   return {
     agent: { name: label, command, args, cwd: path.resolve(values.cwd ?? ".") }, resume: values.resume ?? null, pick, latest: values.continue === true,
     settings: { model: values.model, effort: values.effort, mode: values.mode }, headless: values.headless === true, hub: !values["no-hub"],
     // For telling the user how to come back; only known agents have a short command.
-    label: name === undefined ? null : `toilet-pi acp ${name}`,
+    label: name === null ? null : `toilet-pi ${name}`,
   };
 }
 
@@ -145,10 +137,10 @@ async function runHeadless(options, log) {
   return 1;
 }
 
-export async function runAcp(argv) {
+export async function runAcp(argv, name = null) {
   const log = (text) => process.stderr.write(`toilet-pi: ${text}\n`);
   try {
-    const options = parseAcpArgs(argv);
+    const options = parseAcpArgs(argv, name);
     if (options.help) {
       process.stdout.write(ACP_HELP);
       return 0;

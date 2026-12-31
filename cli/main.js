@@ -26,7 +26,8 @@ export const HELP = `Usage: toilet-pi [--server URL] [--timeout SECONDS] COMMAND
   history SESSION [--since ID] [--last N]
                                      Read sanitized branch transcript without resume
   watch SESSION                      Observe events for --timeout seconds
-  acp AGENT                          Run an ACP agent such as agy here and on the web
+  agy | opencode | omp               Run this agent here and on the web
+  acp -- COMMAND                     The same for any other ACP agent
                                      (see toilet-pi acp --help)
 
 Run login once, then use commands without environment variables.

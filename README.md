@@ -121,7 +121,7 @@ See [.claude-plugin/README.md](.claude-plugin/README.md) for full setup and opti
 #### Antigravity (`agy`) and other ACP agents
 
 ```bash
-npx toilet-pi acp agy
+npx toilet-pi agy
 ```
 
 This opens a chat with the agent in your terminal and shows the same conversation on your Toilet-Pi server, using the connect URL saved by `/toilet-pi setup` or `TOILET_PI_SERVER_URL`. Add `--headless` to use it from the web only. See [docs/acp.md](docs/acp.md).

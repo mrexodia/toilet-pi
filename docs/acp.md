@@ -1,20 +1,20 @@
 # ACP agents
 
-`toilet-pi acp` runs a coding agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com) and mirrors its conversation to your Toilet-Pi server.
+Toilet-Pi can run a coding agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com) and mirror its conversation to your Toilet-Pi server.
 
 ```bash
-toilet-pi acp agy                                       # Antigravity in this terminal and on the web
-toilet-pi acp agy --continue                            # carry on with the latest conversation in this directory
-toilet-pi acp agy --resume                              # choose an earlier one
-toilet-pi acp agy --model gemini-helium --effort low
-toilet-pi acp agy --headless                            # web only, until Ctrl+C
-toilet-pi acp agy -- --sandbox                          # arguments for the agent itself
-toilet-pi acp -- my-agent --acp                         # any other ACP agent
+toilet-pi agy                                       # Antigravity in this terminal and on the web
+toilet-pi agy --continue                            # carry on with the latest conversation in this directory
+toilet-pi agy --resume                              # choose an earlier one
+toilet-pi agy --model gemini-helium --effort low
+toilet-pi agy --headless                            # web only, until Ctrl+C
+toilet-pi agy -- --sandbox                          # arguments for the agent itself
+toilet-pi acp -- my-agent --acp                     # any other ACP agent
 ```
 
 `agy` runs with `--dangerously-skip-permissions`, so it edits files and runs commands in any folder without asking. To approve each action instead, start it with `toilet-pi acp -- agy acp`. Its "Do you trust this folder?" question only exists in its own terminal UI, not over ACP.
 
-`agy`, `opencode`, and `omp` are known by name. Sign in with the agent's own program first. `toilet-pi acp --help` lists all options.
+`agy`, `opencode`, and `omp` have commands of their own; `toilet-pi acp` runs any other agent by its command, after `--`. `toilet-pi acp --help` lists all options.
 
 The connection to the server uses the connect URL saved by `/toilet-pi setup` in Pi, or `TOILET_PI_SERVER_URL`. The chat works without a server; `--no-hub` never connects.
 
@@ -50,7 +50,7 @@ When its stdin and stdout are pipes, the same command is an ACP agent. Anything 
 {
   "agents": {
     "custom": [
-      { "id": "toilet-agy", "name": "agy via Toilet-Pi", "command": "toilet-pi", "args": ["acp", "agy"] }
+      { "id": "toilet-agy", "name": "agy via Toilet-Pi", "command": "toilet-pi", "args": ["agy"] }
     ]
   }
 }

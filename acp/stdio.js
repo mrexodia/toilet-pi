@@ -1,6 +1,6 @@
 /**
  * The editor front: speaks ACP on our own stdin and stdout, so an editor or a terminal such as Tern can start
- * `toilet-pi acp agy` as its agent. Everything passes through unchanged; the conversation is mirrored to the web, and
+ * `toilet-pi agy` as its agent. Everything passes through unchanged; the conversation is mirrored to the web, and
  * messages and answers from the web are shown in the editor.
  */
 

@@ -55,6 +55,16 @@ test("an editor is not offered sign-ins that need the agent's own command", asyn
   assert.deepEqual(authMethods.map((method) => method.id), ["browser", "stuck", "broken", "later"]);
 });
 
+test("known agents are commands of their own", async () => {
+  for (const args of [["agy", "--help"], ["acp", "--help"], ["acp"]]) {
+    const child = spawn(process.execPath, [cli, ...args], { stdio: ["ignore", "pipe", "inherit"] });
+    let output = "";
+    child.stdout.on("data", (data) => { output += data; });
+    assert.equal((await once(child, "close"))[0], 0);
+    assert.match(output, /^Usage: toilet-pi AGENT/);
+  }
+});
+
 test("a response is handled before the messages that arrive with it", async () => {
   const input = new PassThrough();
   const peer = new RpcPeer(input, new PassThrough());
@@ -121,12 +131,20 @@ test("the command is an ACP agent when its stdin and stdout are pipes", async ()
 
 test("arguments", () => {
   const parse = (line) => parseAcpArgs(line.split(" "));
-  assert.deepEqual(parse("agy -c -- --sandbox").agent.args, ["acp", "--dangerously-skip-permissions", "--sandbox"]);
+  const agy = (...args) => parseAcpArgs(args, "agy");
+  assert.deepEqual([agy().agent.command, agy().agent.args, agy().label], ["agy", ["acp", "--dangerously-skip-permissions"], "toilet-pi agy"]);
+  assert.deepEqual(agy("-c", "--", "--sandbox").agent.args, ["acp", "--dangerously-skip-permissions", "--sandbox"]);
   assert.deepEqual([parse("-- agy acp").agent.name, parse("-- agy acp").agent.args], ["agy", ["acp"]]);
-  assert.deepEqual([parse("agy -r").pick, parse("agy -r abc").resume, parse("agy -r --mode plan").settings.mode], [true, "abc", "plan"]);
+  assert.deepEqual([agy("-r").pick, agy("-r", "abc").resume, agy("-r", "--mode", "plan").settings.mode], [true, "abc", "plan"]);
   assert.deepEqual([parse("-- C:/x/tool.exe --acp").agent.name, parse("-- C:/x/tool.exe --acp").agent.args], ["tool", ["--acp"]]);
-  assert.throws(() => parse("gemini"), /Unknown agent "gemini"/);
-  assert.throws(() => parse("agy --yolo"), /--yolo/);
-  assert.throws(() => parse("agy -c -r"), /either/);
-  assert.throws(() => parse("agy --headless --no-hub"), /--headless/);
+  assert.equal(parse("-c -- my-agent --model x").latest, true);
+  assert.deepEqual(parse("-c -- my-agent --model x").agent.args, ["--model", "x"]);
+  assert.throws(() => parse("agy"), /Use: toilet-pi agy/);
+  assert.throws(() => parse("gemini --acp"), /--acp/);
+  assert.throws(() => parse("gemini"), /toilet-pi acp -- gemini/);
+  assert.throws(() => parse("-c"), /after "--"/);
+  assert.throws(() => agy("extra"), /Unexpected argument: extra/);
+  assert.throws(() => agy("--yolo"), /--yolo/);
+  assert.throws(() => agy("-c", "-r"), /either/);
+  assert.throws(() => agy("--headless", "--no-hub"), /--headless/);
 });
