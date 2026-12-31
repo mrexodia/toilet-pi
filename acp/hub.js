@@ -46,7 +46,8 @@ function toMessage(item) {
   const base = { entryId: item.id, ...(item.timestamp ? { timestamp: item.timestamp } : {}) };
   switch (item.type) {
     case "user": return { ...base, role: "user", text: cap(item.text), ...(item.source === "remote" ? { remoteInputId: item.inputId } : {}) };
-    case "assistant": return { ...base, role: "assistant", text: cap(item.text.trimEnd()), ...(item.thinking ? { thinkingText: cap(item.thinking) } : {}), stopReason: "stop" };
+    // The web folds everything up to a message that ends with "stop" into one group.
+    case "assistant": return { ...base, role: "assistant", text: cap(item.text.trimEnd()), ...(item.thinking ? { thinkingText: cap(item.thinking) } : {}), stopReason: item.leadsOn ? "toolUse" : "stop" };
     case "tool": return {
       ...base, ...(item.endedAt && item.timestamp ? { timestamp: item.endedAt, durationMs: item.endedAt - item.startedAt } : {}),
       role: "toolResult", toolCallId: item.call.toolCallId, toolName: item.tool.toolName, text: cap(item.tool.text), isError: item.tool.isError,

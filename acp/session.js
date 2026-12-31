@@ -542,9 +542,11 @@ export class AcpSession extends EventEmitter {
   /** Something Toilet-Pi says, rather than the agent. */
   notice(text, level = "info") { return this.#add({ type: "notice", text: clean(text), level }); }
 
-  #closeOpen() {
+  /** `leadsOn`: the agent carries on from this message, such as with a tool call, so it is not an answer. */
+  #closeOpen(leadsOn = false) {
     const item = this.state.open;
     if (!item) return;
+    item.leadsOn = leadsOn;
     this.state.open = null;
     if (!this.#opening) this.emit("item", item, "done");
   }
@@ -563,7 +565,7 @@ export class AcpSession extends EventEmitter {
     let item = this.state.open;
     // Thinking comes before its answer, so thinking after text begins the next message.
     if (item && ((update.messageId && item.messageId && update.messageId !== item.messageId) || (field === "thinking" && item.text))) {
-      this.#closeOpen();
+      this.#closeOpen(!item.text);
       item = null;
     }
     if (item) {
@@ -580,7 +582,7 @@ export class AcpSession extends EventEmitter {
     if (typeof update.toolCallId !== "string") return;
     let item = tools.get(update.toolCallId);
     if (!item) {
-      this.#closeOpen();
+      this.#closeOpen(true);
       item = { type: "tool", call: { toolCallId: update.toolCallId }, done: false, startedAt: Date.now() };
     }
     const wasDone = item.done;
@@ -610,7 +612,7 @@ export class AcpSession extends EventEmitter {
       if (!this.#opening) this.emit("item", plan.item, "update");
       return;
     }
-    this.#closeOpen();
+    this.#closeOpen(true);
     this.state.plan = { item: this.#add({ type: "plan", text, done: false }), changed: false };
   }
 

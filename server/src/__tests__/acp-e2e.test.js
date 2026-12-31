@@ -11,6 +11,7 @@ import { HubRunner } from '../../../acp/hub.js'
 import { AcpSession } from '../../../acp/session.js'
 import { createAdminSessionToken, createMachineToken, serializeCookie } from '../shared/auth.js'
 import { createNodeServer } from '../node/server.js'
+import { groupCollapsedHistory } from '../../public/history-grouping.js'
 
 const agent = fileURLToPath(new URL('../../../test/fixtures/acp-agent.js', import.meta.url))
 const cleanups = []
@@ -85,6 +86,17 @@ describe('ACP agents on the hub', () => {
     expect(snapshot).toMatchObject({ busy: false, sessionName: 'Chat: echo', contextWindowTokens: 100000, queuedInputs: [], streamingText: null })
     expect(snapshot.history.map(m => m.text)).toEqual(['echo typed here', 'You said: typed here', 'echo from the web', 'You said: from the web'])
     expect(session.items.filter(item => item.type === 'user').map(item => item.source)).toEqual(['local', 'remote'])
+  })
+
+  it('lets the web fold thinking and tools into one group per turn', async () => {
+    const { session, web, guid } = await fixture()
+    await session.submit({ text: 'work' }).done
+    await web.text('All done.')
+    await session.submit({ text: 'echo hi' }).done
+    await web.text('You said: hi')
+    const { history } = await web.snapshot(guid)
+    expect(history.filter(m => m.role === 'assistant').map(m => m.stopReason)).toEqual(['toolUse', 'toolUse', 'toolUse', 'stop', 'stop'])
+    expect(groupCollapsedHistory(history).map(group => group.messages?.length ?? group.message.text)).toEqual(['work', 6, 'All done.', 'echo hi', 'You said: hi'])
   })
 
   it('answers a permission prompt from the web', async () => {

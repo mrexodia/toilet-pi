@@ -52,6 +52,20 @@ async function prompt({ sessionId, prompt: blocks }) {
         if (cancelled) return { stopReason: "cancelled" };
         if (mine === 1 && queuedSteer > 0) return { stopReason: "end_turn" };
         break;
+      case "work": {
+        const think = (step) => update(sessionId, "agent_thought_chunk", { content: { type: "text", text: `Thought ${step}.` }, messageId: `step-${stepId}-${step}` });
+        const tool = (step) => update(sessionId, "tool_call", { toolCallId: `work-${stepId}-${step}`, kind: "execute", title: "ls", rawInput: { CommandLine: "ls" }, status: "completed", rawOutput: { output: "a.txt", exit_code: 0 } });
+        think(1);
+        tool(1);
+        tool(2);
+        think(2);
+        think(3);
+        say(sessionId, "One more.", `step-${stepId}-3`);
+        tool(3);
+        think(4);
+        say(sessionId, "All done.", `step-${stepId}-4`);
+        break;
+      }
       case "edit": {
         const call = { toolCallId: `edit-${stepId}`, kind: "edit", title: "File a.txt", rawInput: { Path: "/C:/w/a.txt", Target: "beta", Replacement: "BETA" } };
         update(sessionId, "tool_call", { ...call, status: "in_progress" });
