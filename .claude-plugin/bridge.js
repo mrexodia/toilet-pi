@@ -98,6 +98,7 @@ export class Bridge {
 	#exitOnStop;
 	#hostId = process.env.TOILET_PI_HOST_ID || hostname();
 	#name = process.env.TOILET_PI_SESSION_NAME || null;
+	#renamed = false;
 
 	/** @type {{ sessionGuid: string, transcriptPath: string | null, cwd: string | null } | null} */
 	#session = null;
@@ -442,8 +443,9 @@ export class Bridge {
 		if (previous && isValidSessionId(previous)) this.#unlisten(sessionEndpoint(previous));
 		void this.#listen(sessionEndpoint(sessionGuid));
 		this.#session = { sessionGuid, transcriptPath: null, cwd: typeof input.cwd === "string" ? input.cwd : process.cwd() };
-		// A /rename title belongs to its session: start over, keeping an explicit override.
+		// A title belongs to its session: start over, keeping an explicit override.
 		this.#name = process.env.TOILET_PI_SESSION_NAME || null;
+		this.#renamed = false;
 		this.#transcript = new Transcript();
 		this.#inputs.clear();
 		this.#permissions.clear();
@@ -571,10 +573,7 @@ export class Bridge {
 					this.#transcript = new Transcript();
 				}
 				for (const entry of entries) {
-					if (entry?.type === "custom-title" && typeof entry.customTitle === "string" && !process.env.TOILET_PI_SESSION_NAME) {
-						this.#name = entry.customTitle;
-						if (!silent) this.#emit({ type: "session_name", sessionName: this.#name });
-					}
+					this.#applyTitle(entry, silent);
 					for (const event of this.#transcript.apply(entry)) {
 						if (event.type === "delivered") {
 							for (const inputId of event.inputIds) this.#delivered(inputId, silent);
@@ -615,6 +614,18 @@ export class Bridge {
 			}
 		}).catch((error) => log(`transcript: ${error instanceof Error ? error.message : String(error)}`));
 		return this.#pulling;
+	}
+
+	/** A /rename title wins over the one Claude Code generates, and TOILET_PI_SESSION_NAME over both. */
+	#applyTitle(entry, silent) {
+		if (process.env.TOILET_PI_SESSION_NAME) return;
+		const renamed = entry?.type === "custom-title";
+		const title = renamed ? entry.customTitle : entry?.type === "ai-title" && !this.#renamed ? entry.aiTitle : null;
+		if (typeof title !== "string") return;
+		this.#renamed = renamed;
+		if (title === this.#name) return;
+		this.#name = title;
+		if (!silent) this.#emit({ type: "session_name", sessionName: title });
 	}
 
 	#setBusy(busy, outcome = "settled") {

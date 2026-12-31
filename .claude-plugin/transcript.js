@@ -228,6 +228,8 @@ export class Transcript {
 		// Channel messages (including our own remote inputs) are stored as meta entries with a channel origin.
 		const fromChannel = entry.origin?.kind === "channel";
 		if (entry.isSidechain || entry.isCompactSummary || (entry.isMeta && !fromChannel)) return out;
+		// Claude Code tells the model about finished background tasks in user entries; nobody typed those.
+		if (entry.origin?.kind === "task-notification") return out;
 		if (typeof entry.cwd === "string") this.cwd = entry.cwd;
 		const message = entry.message;
 		if (!message || (entry.type !== "user" && entry.type !== "assistant")) return out;

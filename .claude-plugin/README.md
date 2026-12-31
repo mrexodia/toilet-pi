@@ -122,7 +122,7 @@ toilet-pi abort <session>
 | --- | --- |
 | `TOILET_PI_SERVER_URL` | Machine connect URL, used when the plugin's `connect_url` option is empty; otherwise the one `/toilet-pi setup` saved is used. |
 | `TOILET_PI_CLAUDE=0` | Turn the integration off for one session: the bridge stays inert and hooks do nothing. |
-| `TOILET_PI_SESSION_NAME` | The session's name on the hub (otherwise Claude Code's `/rename` title, else the first message). |
+| `TOILET_PI_SESSION_NAME` | The session's name on the hub (otherwise the `/rename` title, else the one Claude Code generates, else the first message). |
 | `TOILET_PI_HOST_ID` | Host id sent in the hello, as for the pi extension. |
 | `TOILET_PI_CLAUDE_LOG` | Append the bridge's log to this file. Claude Code's own debug log keeps little of it. |
 

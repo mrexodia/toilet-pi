@@ -218,6 +218,17 @@ test("cost, sidechains and slash-command plumbing", () => {
 	assert.deepEqual(t.apply({ type: "summary", summary: "x" }), []);
 });
 
+test("notifications about background tasks are not shown as user messages", () => {
+	const t = new Transcript();
+	const text = "<task-notification>\n<task-id>b1</task-id>\n</task-notification>";
+	const entry = { type: "user", uuid: "n1", timestamp: at, message: { role: "user", content: text } };
+	assert.deepEqual(t.apply({ ...entry, origin: { kind: "task-notification" }, promptSource: "system" }), []);
+	assert.equal(t.messages.length, 0);
+	// The same text typed by a person stays.
+	t.apply({ ...entry, origin: { kind: "human" }, promptSource: "typed" });
+	assert.equal(t.messages[0].text, text);
+});
+
 test("a user interrupt (Esc) is reported so the bridge can end the turn", () => {
 	const t = new Transcript();
 	const events = t.apply({ type: "user", uuid: "i1", timestamp: at, message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user for tool use]" }] } });
@@ -657,6 +668,44 @@ test("Bridge idle_prompt clears abortRequested, SessionEnd cleans up, and malfor
 			if (prevSession === undefined) delete process.env.CLAUDE_CODE_SESSION_ID; else process.env.CLAUDE_CODE_SESSION_ID = prevSession;
 			if (prevUrl === undefined) delete process.env.TOILET_PI_CLAUDE_CONNECT_URL; else process.env.TOILET_PI_CLAUDE_CONNECT_URL = prevUrl;
 			if (prevConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prevConfig;
+		}
+	});
+});
+
+test("a session is named by /rename, else by the title Claude Code generates", async () => {
+	await withTempDir("tp-bridge-title-", async (dir) => {
+		const overrides = { TOILET_PI_CLAUDE_RUN_DIR: dir, CLAUDE_CONFIG_DIR: dir, TOILET_PI_CLAUDE_CONNECT_URL: "ws://127.0.0.1:9/ws?token=abc", CLAUDE_CODE_SESSION_ID: undefined, TOILET_PI_SESSION_NAME: undefined };
+		const previous = Object.fromEntries(Object.keys(overrides).map((key) => [key, process.env[key]]));
+		const setEnv = (values) => { for (const [key, value] of Object.entries(values)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } };
+		setEnv(overrides);
+		const sockets = [];
+		const bridge = new Bridge({ mcp: makeMockMcp(), createSocket: () => { sockets.push(makeMockSocket()); return sockets.at(-1); }, exitOnStop: false });
+		try {
+			const projDir = join(dir, "projects", "-demo");
+			mkdirSync(projDir, { recursive: true });
+			const line = (entry) => `${JSON.stringify(entry)}\n`;
+			const generated = (aiTitle) => line({ type: "ai-title", aiTitle });
+			const start = async (id, content) => {
+				const file = join(projDir, `${id}.jsonl`);
+				writeFileSync(file, content);
+				await bridge.onHook({ hook_event_name: "SessionStart", session_id: id, transcript_path: file });
+				return file;
+			};
+			const names = () => sockets[0].sent.flatMap((m) => (m.event?.type === "session_name" ? [m.event.sessionName] : []));
+			const file = await start("sess-title", generated("Generated"));
+			const hello = () => { sockets.at(-1).emit("open"); return sockets.at(-1).sent.find((m) => m.type === "hello"); };
+			assert.equal(hello().sessionName, "Generated");
+			appendFileSync(file, generated("Generated") + generated("Better") + line({ type: "custom-title", customTitle: "Mine" }) + generated("Ignored"));
+			for (let i = 0; i < 100 && !names().includes("Mine"); i++) await new Promise((r) => setTimeout(r, 20));
+			assert.deepEqual(names(), ["Better", "Mine"]);
+			// The next session starts without the old title, and a generated one counts again.
+			await start("sess-next", generated("Next"));
+			for (let i = 0; i < 100 && sockets.length < 2; i++) await new Promise((r) => setTimeout(r, 20));
+			assert.equal(sockets.length, 2);
+			assert.equal(hello().sessionName, "Next");
+		} finally {
+			await bridge.stop();
+			setEnv(previous);
 		}
 	});
 });
