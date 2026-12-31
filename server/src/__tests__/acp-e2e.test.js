@@ -1,7 +1,9 @@
 // Isolated E2E: the real ACP session and hub runner, a scripted agent process and the real server on a free port.
 import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { WebSocket } from 'ws'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -139,6 +141,50 @@ describe('ACP agents on the hub', () => {
     await session.configure({ model: 'beta' })
     await web.event('configuration', event => event.configuration.modelId === 'beta')
   })
+
+  it('starts the same agent in another folder', async () => {
+    const { session, web, guid } = await fixture()
+    const folder = realpathSync(mkdtempSync(join(tmpdir(), 'toilet-acp-launch-')))
+    // Windows keeps the folder locked until the process in it is gone.
+    cleanups.push(() => vi.waitFor(() => rmSync(folder, { recursive: true, force: true }), { timeout: 8000, interval: 100 }))
+    const { hostId } = (await web.find(m => m.type === 'overview')).hosts[0]
+    const start = (fields) => {
+      const requestId = randomUUID()
+      web.send({ type: 'control_request', operation: 'new', requestId, hostId, launcherSessionGuid: guid, ...fields })
+      return vi.waitFor(() => {
+        const answer = web.messages.find(m => m.type === 'control_response' && m.requestId === requestId)
+        if (!answer) throw new Error('No answer yet')
+        return answer
+      }, { timeout: 10_000, interval: 20 })
+    }
+    expect(await start({ cwd: join(folder, 'missing') })).toMatchObject({ success: false, error: { code: 'launch_failed' } })
+    expect(await start({ cwd: folder, runtime: 'pi' })).toMatchObject({ success: false })
+    const answer = await start({ cwd: folder })
+    expect(answer).toMatchObject({ success: true, data: { status: 'running' } })
+    const started = answer.data.sessionGuid
+    const stop = () => {
+      web.send({ type: 'control_request', operation: 'terminate', requestId: randomUUID(), sessionGuid: started })
+      return web.find(m => m.type === 'overview' && !m.hosts.some(host => host.sessions.some(s => s.sessionGuid === started && s.owner)))
+    }
+    // Its process is not ours: whatever fails below, it must not stay behind.
+    cleanups.push(stop)
+    expect(started).not.toBe(guid)
+    expect(await web.snapshot(started)).toMatchObject({ cwd: folder })
+    // It lives on without the session it came from.
+    await session.close()
+    web.send({ type: 'input', sessionGuid: started, text: 'echo still here', inputId: randomUUID() })
+    await web.text('You said: still here')
+    await stop()
+  }, 20_000)
+
+  it('reports an agent that does not start', async () => {
+    const { session, web, guid } = await fixture()
+    const { hostId } = (await web.find(m => m.type === 'overview')).hosts[0]
+    session.args = ['no-such-agent.js']
+    const requestId = randomUUID()
+    web.send({ type: 'control_request', operation: 'new', requestId, hostId, launcherSessionGuid: guid, cwd: tmpdir() })
+    await vi.waitFor(() => expect(web.messages.find(m => m.type === 'control_response' && m.requestId === requestId)).toMatchObject({ success: false }), { timeout: 10_000 })
+  }, 15_000)
 
   it('moves to another session when the terminal opens one', async () => {
     const { session, hub, web } = await fixture()

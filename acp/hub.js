@@ -8,6 +8,7 @@ import { hostname } from "node:os";
 import { buildHistoryPage } from "../history-page.js";
 import { createRunnerConnection } from "../runner-socket.js";
 import { buildConnectUrl, parseToiletPiInput, readToiletPiConfig, redactUrlTokens } from "../toilet-pi-config.js";
+import { launchAgent } from "./launch.js";
 import { toolHeader } from "./tools.js";
 
 const HELLO_MESSAGES = 300;
@@ -77,11 +78,14 @@ export class HubRunner {
   #contextWindow = null;
   #lastPermissionClosedAt = 0;
   #unsubscribe = [];
+  #launchId;
+  #canLaunch = process.env.TOILET_PI_DISABLE_LAUNCH !== "1";
 
-  /** @param {{ session: import("./session.js").AcpSession, url?: string, log?: (text: string) => void, createSocket?: Function }} options */
-  constructor({ session, url, log = () => {}, createSocket }) {
+  /** @param {{ session: import("./session.js").AcpSession, url?: string, log?: (text: string) => void, launchId?: string | null, createSocket?: Function }} options */
+  constructor({ session, url, log = () => {}, launchId = null, createSocket }) {
     this.#session = session;
     this.#url = url;
+    this.#launchId = launchId;
     this.#log = (text) => log(redactUrlTokens(text));
     this.#connection = createRunnerConnection({
       createSocket,
@@ -192,8 +196,8 @@ export class HubRunner {
     this.#contextWindow = session.usage.size;
     this.#connection.send({
       type: "hello", role: "interactive",
-      capabilities: ["input_tracking_v1", "history_v1", "agent_settled_v1", ...(session.option("model") ? ["model_control_v1"] : [])],
-      hostId: process.env.TOILET_PI_HOST_ID || hostname(), hostname: hostname(), launchRequestId: null,
+      capabilities: ["input_tracking_v1", "history_v1", "agent_settled_v1", ...(session.option("model") ? ["model_control_v1"] : []), ...(this.#canLaunch ? ["launch_new_v1"] : [])],
+      hostId: process.env.TOILET_PI_HOST_ID || hostname(), hostname: hostname(), launchRequestId: this.#launchId,
       sessionGuid: this.#guid, sessionFile: null, sessionName: session.name ?? session.agentName, cwd: session.cwd,
       model: configuration.modelId, configuration,
       contextWindowTokens: session.usage.size, contextTokens: session.usage.used, costUsd: session.usage.cost,
@@ -331,8 +335,24 @@ export class HubRunner {
       case "input": return this.#dispatch(typeof message.inputId === "string" && message.inputId ? message.inputId : randomUUID(), String(message.text ?? ""), "steer");
       case "abort_and_release": return void this.#session.abort();
       case "start_background_session":
-        return void this.#connection.send({ type: "runner_status", requestId: message.requestId, status: "error", error: "ACP sessions cannot launch new sessions" });
+        return void this.#launch(message);
       case "error": return this.#log(`server: ${message.message}`);
+    }
+  }
+
+  /** The new session reports its own success by connecting; the server takes failures only from here. */
+  async #launch({ requestId, cwd, createNew, runtime }) {
+    const onFailed = (error) => {
+      this.#log(`launch: ${error.message}`);
+      this.#connection.send({ type: "runner_status", requestId, status: "error", error: error.message });
+    };
+    try {
+      if (!this.#canLaunch || createNew !== true) throw new Error("This session cannot do that");
+      if (runtime) throw new Error(`An ${this.#session.agentName} session cannot start ${runtime}`);
+      const { command, args } = this.#session;
+      await launchAgent({ command, args, cwd, launchId: requestId, url: this.#url, onFailed });
+    } catch (error) {
+      onFailed(error);
     }
   }
 

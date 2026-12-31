@@ -42,6 +42,14 @@ If the agent is not signed in, the chat first asks how to sign in; `/login` open
 
 A permission prompt can be answered in the terminal or on the web; the first answer counts. On the web, reply `yes`, `no`, or `always` (when offered), with the ID shown when several prompts are open.
 
+## New sessions from the web
+
+With an ACP session selected, **+** starts the same agent in the folder you enter, with the same command and arguments. So a session started from `toilet-pi agy` does not ask for permission either. It has no terminal, keeps running when the first session ends, and stops when you close it on the web. To pick it up in a terminal afterwards, use `--resume` in its folder.
+
+- The agent must be signed in, and any file named in its arguments needs a full path.
+- From the Projects tab, the server uses the machine's supervisor or any connected session that can start new ones, which may be an ACP session.
+- `TOILET_PI_DISABLE_LAUNCH=1` turns this off.
+
 ## Tern and editors
 
 When its stdin and stdout are pipes, the same command is an ACP agent. Anything that can start a custom ACP agent can use it, and the web sees that conversation too. For [Tern](https://github.com/stencil-hq/tern), add this to its settings and run `tern acp toilet-agy`:
@@ -60,6 +68,6 @@ On Windows, use `node` as the command and the full path of `cli/toilet-pi.js` as
 
 ## Limits
 
-- The web cannot start ACP sessions or reopen closed ones.
+- The web cannot reopen closed ACP sessions.
 - The web shows a pasted image only as `[image #1]`.
 - Do not open one conversation in two programs at once: agents do not notice, and its history splits.
