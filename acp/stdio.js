@@ -14,6 +14,7 @@ export class EditorFront {
   #peer;
   #agent;
   #hubOptions;
+  #settings;
   #log;
   #session = null;
   #hub = null;
@@ -26,10 +27,11 @@ export class EditorFront {
   #claimed = false;
   #finish;
 
-  /** @param {{ input?: import("node:stream").Readable, output?: import("node:stream").Writable, agent: { name: string, command: string, args: string[], cwd: string }, hub?: object | null, log: (text: string) => void }} options */
-  constructor({ input = process.stdin, output = process.stdout, agent, hub = {}, log }) {
+  /** @param {{ input?: import("node:stream").Readable, output?: import("node:stream").Writable, agent: { name: string, command: string, args: string[], cwd: string }, hub?: object | null, settings?: object, log: (text: string) => void }} options */
+  constructor({ input = process.stdin, output = process.stdout, agent, hub = {}, settings = {}, log }) {
     this.#agent = agent;
     this.#hubOptions = hub;
+    this.#settings = settings;
     this.#log = log;
     this.done = new Promise((resolve) => { this.#finish = resolve; });
     this.#peer = new RpcPeer(input, output);
@@ -98,6 +100,8 @@ export class EditorFront {
     let result;
     try {
       result = await this.#session.open({ sessionId, cwd, method, params: rest });
+      await this.#session.configure(this.#settings);
+      if (result.configOptions) result = { ...result, configOptions: this.#session.state.options };
     } catch (error) {
       this.#claimed = false;
       throw error;

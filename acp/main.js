@@ -79,6 +79,8 @@ export function parseAcpArgs(argv) {
   return {
     agent: { name: label, command, args, cwd: path.resolve(values.cwd ?? ".") }, resume: values.resume ?? null, pick, latest: values.continue === true,
     settings: { model: values.model, effort: values.effort, mode: values.mode }, headless: values.headless === true, hub: !values["no-hub"],
+    // For telling the user how to come back; only known agents have a short command.
+    label: name === undefined ? null : `toilet-pi acp ${name}`,
   };
 }
 
@@ -145,7 +147,7 @@ export async function runAcp(argv) {
     if (process.stdin.isTTY && process.stdout.isTTY) return await (await import("./tui.js")).runTui(options);
     if (process.stdin.isTTY || process.stdout.isTTY) throw usage("Run this in a terminal, or use --headless.");
     const { EditorFront } = await import("./stdio.js");
-    return await new EditorFront({ agent: options.agent, hub: options.hub ? {} : null, log }).done;
+    return await new EditorFront({ agent: options.agent, hub: options.hub ? {} : null, settings: options.settings, log }).done;
   } catch (error) {
     log(error.message);
     return error.exitCode ?? 1;

@@ -77,6 +77,7 @@
     "setup": "npm install && npm install --prefix server && npm run build:client --prefix server"
   },
   "dependencies": {
+    "@earendil-works/pi-tui": "^1.12.0",
     "ws": "^8.21.3"
   },
   "peerDependencies": {

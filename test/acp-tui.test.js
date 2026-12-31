@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
+import test from "node:test";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { AcpSession } from "../acp/session.js";
+import { describeTool } from "../acp/tools.js";
+import { ChatUi } from "../acp/tui.js";
+import { duration, itemView, PermissionPrompt, spread } from "../acp/tui-parts.js";
+
+const agent = fileURLToPath(new URL("./fixtures/acp-agent.js", import.meta.url));
+const plain = (text) => stripVTControlCharacters(text);
+
+class FakeTerminal {
+  columns = 80;
+  rows = 30;
+  kittyProtocolActive = false;
+  output = "";
+  title = "";
+  start(onInput) { this.input = onInput; }
+  stop() {}
+  async drainInput() {}
+  write(data) { this.output += data; }
+  setTitle(title) { this.title = title; }
+  moveBy() {} hideCursor() {} showCursor() {} clearLine() {} clearFromCursor() {} clearScreen() {} setProgress() {} setProgramStatus() {}
+}
+
+async function fixture(t) {
+  const terminal = new FakeTerminal();
+  const ui = new ChatUi({ agentName: "fake", cwd: process.cwd(), terminal });
+  const session = new AcpSession({ name: "fake", command: process.execPath, args: [agent], cwd: process.cwd() });
+  t.after(async () => { ui.stop(); await session.close(); });
+  ui.start();
+  await session.start();
+  await session.open();
+  ui.attach(session, null);
+  const type = (text) => { for (const char of text) terminal.input(char); };
+  return {
+    ui, session, terminal, type,
+    send: (text) => { type(text); terminal.input("\r"); },
+    async sees(text) {
+      for (let i = 0; i < 200; i++) {
+        if (plain(terminal.output).includes(text)) return;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.fail(`Not on screen: ${text}\n${plain(terminal.output).slice(-1500)}`);
+    },
+    clear: () => { terminal.output = ""; },
+  };
+}
+
+test("typing a message shows it with its answer", async (t) => {
+  const { send, sees, terminal, session } = await fixture(t);
+  send("echo hello");
+  await sees("You said: hello");
+  await sees("▌ echo hello");
+  await sees("ALPHA · LOW");
+  assert.equal(session.items[0].source, "local");
+  assert.equal(terminal.title, "Chat: echo · fake");
+});
+
+test("a permission prompt ignores the sentence it interrupts", async (t) => {
+  const { session, terminal, type, sees, clear } = await fixture(t);
+  type("half a sen");
+  session.submit({ text: "run danger", source: "remote" });
+  const [entry] = await once(session, "permission");
+  // Still typing: neither the digit nor Enter may answer.
+  type("tence 1");
+  terminal.input("\r");
+  assert.equal(session.permissions.has(entry.key), true);
+  await sees("Run this command?");
+  await new Promise((resolve) => setTimeout(resolve, 750));
+  clear();
+  terminal.input("3");
+  assert.equal(session.permissions.size, 0);
+  await sees("half a sentence 1");
+  await sees("Not run.");
+});
+
+test("a prompt answered on the web gives the input back", async (t) => {
+  const { session, send, sees } = await fixture(t);
+  send("run ls");
+  const [entry] = await once(session, "permission");
+  await sees("Run this command?");
+  session.answerPermission(entry.key, "allow", "remote");
+  await sees("✓ Allow · answered on the web");
+  await sees("Ran it.");
+  send("echo still typing here");
+  await sees("You said: still typing here");
+});
+
+test("Esc stops the agent and hands queued messages back", async (t) => {
+  const { session, terminal, send, sees } = await fixture(t);
+  send("slow");
+  await sees("Working");
+  send("echo later");
+  await sees("↳ echo later");
+  const idle = new Promise((resolve) => session.on("busy", (busy) => { if (!busy) resolve(); }));
+  terminal.input("\x1b");
+  await idle;
+  assert.equal(session.queue.length, 0);
+  await sees("Stopped.");
+  terminal.input("\r");
+  await sees("You said: later");
+});
+
+test("pickers change settings and reopen conversations", async (t) => {
+  const { session, terminal, send, sees } = await fixture(t);
+  send("/model");
+  await sees("Choose the model");
+  terminal.input("\x1b[B");
+  terminal.input("\r");
+  await sees("BETA · LOW");
+  terminal.input("\x1b[Z");
+  await sees("BETA · HIGH");
+  assert.deepEqual(session.configuration(), { provider: "fake", modelId: "beta", thinkingLevel: "high" });
+  send("/resume");
+  await sees("Earlier chat");
+  terminal.input("\r");
+  await sees("earlier answer");
+  assert.equal(session.sessionId, "old-1");
+});
+
+test("Ctrl+C clears the input first and needs a second press to quit", async (t) => {
+  const { ui, terminal, type, sees } = await fixture(t);
+  let left = false;
+  ui.done.then(() => { left = true; });
+  type("draft");
+  terminal.input("\x03");
+  terminal.input("\x03");
+  await sees("Press Ctrl+C again to quit");
+  assert.equal(left, false);
+  terminal.input("\x03");
+  assert.equal(await ui.done, "user");
+});
+
+test("nothing is ever wider than the terminal", () => {
+  const long = `${"word ".repeat(40)}${"x".repeat(150)}\t表情文字😀${"漢".repeat(60)}`;
+  const at = { timestamp: 0, startedAt: 0, endedAt: 5000 };
+  const diff = { type: "diff", path: `/w/${"d/".repeat(60)}a.txt`, oldText: `${long}\nb`, newText: `c\n${long}` };
+  const calls = [
+    { kind: "execute", rawInput: { command: long }, status: "completed", rawOutput: { output: `${long}\n`.repeat(20) } },
+    { kind: "edit", status: "completed", content: [diff] }, { kind: "edit", status: "failed", content: [{ ...diff, oldText: null }] }, { kind: "other", title: long, status: "in_progress" },
+  ];
+  const items = [
+    { type: "user", text: long, source: "remote" }, { type: "user", text: long }, { type: "assistant", text: `# ${long}\n\n- ${long}\n\n\`\`\`\n${long}\n\`\`\``, thinking: long },
+    { type: "notice", level: "error", text: long }, { type: "plan", text: `✓ ${long}\n→ ${long}` }, ...calls.map((call) => ({ ...at, type: "tool", call, done: call.status !== "in_progress", tool: describeTool(call) })),
+  ];
+  const prompts = calls.map((call) => new PermissionPrompt({ entry: { tool: describeTool(call), options: [{ optionId: "a", name: long, kind: "allow_once" }] }, waiting: 2, lastKeyAt: 0 }));
+  for (const width of [4, 8, 13, 40, 200]) {
+    const lines = [];
+    for (const expanded of [false, true]) for (const item of items) lines.push(...itemView(item, { expanded, cwd: "/w" }).render(width));
+    if (width >= 8) for (const prompt of prompts) lines.push(...prompt.render(width));
+    lines.push(spread(long, "right side", width));
+    for (const line of lines) assert.ok(visibleWidth(line) <= width, `${visibleWidth(line)} > ${width}: ${JSON.stringify(plain(line))}`);
+  }
+  assert.deepEqual([duration(900), duration(61_000), duration(3_700_000)], ["1s", "1m 1s", "1h 1m"]);
+});

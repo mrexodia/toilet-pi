@@ -19,7 +19,7 @@ async function fixture(t) {
   const connected = once(server, "connection");
   const toFront = new PassThrough(), fromFront = new PassThrough();
   const front = new EditorFront({
-    input: toFront, output: fromFront, agent: { name: "fake", command: process.execPath, args: [agent], cwd: process.cwd() },
+    input: toFront, output: fromFront, agent: { name: "fake", command: process.execPath, args: [agent], cwd: process.cwd() }, settings: { effort: "high" },
     hub: { url: `ws://127.0.0.1:${server.address().port}/ws?token=x` }, log: () => {},
   });
   t.after(async () => {
@@ -38,7 +38,8 @@ async function fixture(t) {
   editor.onNotification = (method, params) => note([method, params.update?.sessionUpdate ?? params.requestId, params.update?.content?.text]);
   await editor.request("initialize", { protocolVersion: 1, clientInfo: { name: "editor", version: "1" }, clientCapabilities: {} });
   const opening = editor.request("session/new", { cwd: process.cwd(), mcpServers: [] }).then((result) => { note(["opened"]); return result; });
-  const { sessionId } = await opening;
+  const { sessionId, configOptions } = await opening;
+  assert.equal(configOptions.find((option) => option.id === "thought_level").currentValue, "high");
   const [socket] = await connected;
   let inputs = 0;
   const web = (text) => socket.send(JSON.stringify({ type: "input", sessionGuid: `acp-${sessionId}`, text, inputId: `web-${++inputs}` }));
