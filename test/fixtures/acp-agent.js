@@ -26,6 +26,7 @@ async function prompt({ sessionId, prompt: blocks }) {
   try {
     switch (word) {
       case "echo": say(sessionId, "You said: "); say(sessionId, text.slice(5)); break;
+      case "look": say(sessionId, `Saw ${blocks.filter((block) => block.type === "image").map((block) => `${block.mimeType} ${block.data}`).join(", ") || "nothing"}`); break;
       case "think":
         update(sessionId, "agent_thought_chunk", { content: { type: "text", text: "Hmm." }, messageId: `step-${stepId}` });
         say(sessionId, "Thought about it.");

@@ -1,8 +1,12 @@
 /** The terminal chat: one view of an AcpSession, next to the web. */
 
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
+import path from "node:path";
 import { CombinedAutocompleteProvider, Container, Editor, isKeyRelease, Loader, matchesKey, ProcessTerminal, TuiMainScreen } from "@earendil-works/pi-tui";
+import { getAgentDir } from "../toilet-pi-config.js";
 import { HubRunner } from "./hub.js";
+import { clipboardImage } from "./images.js";
 import { openSession } from "./main.js";
 import { optionChoices } from "./session.js";
 import { oneLine } from "./tools.js";
@@ -21,6 +25,9 @@ const COMMANDS = [
 const KEYS = `Enter        Send; while the agent works, add to what it is doing or queue
 Shift+Enter  New line (or Ctrl+J)
 Esc          Stop the agent
+Ctrl+V       Paste an image (Alt+V where the terminal keeps Ctrl+V for text)
+@            Complete a file name from anywhere below this folder
+Tab          Complete a path
 Alt+Up       Take queued messages back to edit them
 Ctrl+O       Show full or short tool output and thinking
 Shift+Tab    Next thinking level
@@ -28,6 +35,20 @@ Ctrl+L       Choose the model
 Ctrl+C       Clear the input; twice to quit`;
 const NAMES = { model: "model", thought_level: "thinking level", mode: "mode" };
 const tokens = (count) => (count >= 1_000_000 ? `${+(count / 1_000_000).toFixed(1)}M` : count >= 1000 ? `${Math.round(count / 1000)}k` : String(count));
+
+/** The file finder behind `@`. Pi downloads its own copy when there is none on the PATH. */
+export function findFd(env = process.env) {
+  const suffix = process.platform === "win32" ? ".exe" : "";
+  const folders = [...(env.PATH ?? env.Path ?? "").split(path.delimiter).filter(Boolean), path.join(getAgentDir(), "bin")];
+  for (const folder of folders) for (const name of ["fd", "fdfind"]) {
+    const file = path.join(folder, `${name}${suffix}`);
+    try { if (statSync(file).isFile()) return file; } catch { /* not here */ }
+  }
+  return null;
+}
+
+/** Images that can still be sent: a message may come back from the queue or the input history. */
+const KEEP_IMAGES = 20;
 
 export class ChatUi {
   #tui;
@@ -50,9 +71,15 @@ export class ChatUi {
   #off = [];
   #queued;
   #footer;
+  #fd = findFd();
+  #readImage;
+  /** Marker number → image. The marker in the text decides whether an image is sent. */
+  #images = new Map();
+  #imageCount = 0;
 
-  /** @param {{ agentName: string, cwd: string, terminal?: import("@earendil-works/pi-tui").Terminal }} options */
-  constructor({ agentName, cwd, terminal = new ProcessTerminal() }) {
+  /** @param {{ agentName: string, cwd: string, terminal?: import("@earendil-works/pi-tui").Terminal, readImage?: typeof clipboardImage }} options */
+  constructor({ agentName, cwd, terminal = new ProcessTerminal(), readImage = clipboardImage }) {
+    this.#readImage = readImage;
     this.#agentName = agentName;
     this.#view = { expanded: false, cwd };
     this.#tui = new TuiMainScreen(terminal);
@@ -158,7 +185,7 @@ export class ChatUi {
     const own = new Set(COMMANDS.map((command) => command.name));
     const commands = this.#session.commands.filter((command) => !own.has(command.name))
       .map((command) => ({ name: oneLine(command.name), description: oneLine(command.description), argumentHint: command.input?.hint ? oneLine(command.input.hint) : undefined }));
-    this.#editor.setAutocompleteProvider(new CombinedAutocompleteProvider([...COMMANDS, ...commands], this.#session.cwd));
+    this.#editor.setAutocompleteProvider(new CombinedAutocompleteProvider([...COMMANDS, ...commands], this.#session.cwd, this.#fd));
   }
 
   /** What sits under the conversation: a question if there is one, otherwise the input. */
@@ -252,10 +279,29 @@ export class ChatUi {
     if (this.#prompt || this.#picker) return undefined;
     if (matchesKey(data, "ctrl+d") && !this.#editor.getText()) { this.quit("user"); return consume; }
     if (matchesKey(data, "escape") && !this.#editor.isShowingAutocomplete()) { this.#stopAgent(); return consume; }
+    // Some terminals send an empty paste when the clipboard holds no text.
+    if (matchesKey(data, "ctrl+v") || matchesKey(data, "alt+v") || data === "\x1b[200~\x1b[201~") { void this.#pasteImage(); return consume; }
     if (matchesKey(data, "ctrl+l")) { this.#choose("model"); return consume; }
     if (matchesKey(data, "shift+tab")) { this.#nextThinking(); return consume; }
     if (matchesKey(data, "alt+up") && this.#session.queue.some((prompt) => prompt.source === "local")) { this.#editQueued(); return consume; }
     return undefined;
+  }
+
+  async #pasteImage() {
+    if (!this.#session.init?.agentCapabilities?.promptCapabilities?.image) return this.#flash(`${this.#agentName} does not accept images`);
+    let image;
+    try { image = await this.#readImage(); } catch (error) { return this.#flash(error.message); }
+    if (image === null) return this.#flash("There is no image on the clipboard");
+    this.#images.set(++this.#imageCount, image);
+    if (this.#images.size > KEEP_IMAGES) this.#images.delete(this.#images.keys().next().value);
+    this.#editor.insertTextAtCursor(`[image #${this.#imageCount}] `);
+    this.#tui.requestRender();
+  }
+
+  /** The text, followed by the images its markers name. */
+  #blocks(text) {
+    const numbers = new Set([...text.matchAll(/\[image #(\d+)\]/g)].map((match) => Number(match[1])));
+    return [{ type: "text", text }, ...[...numbers].flatMap((number) => (this.#images.has(number) ? [{ type: "image", ...this.#images.get(number) }] : []))];
   }
 
   #editQueued() {
@@ -283,7 +329,7 @@ export class ChatUi {
     this.#editor.addToHistory(text);
     const command = /^\/(\w+)$/.exec(text)?.[1];
     if (command && COMMANDS.some((each) => each.name === command)) return this.#run(command);
-    this.#session.submit({ text });
+    this.#session.submit({ text, blocks: this.#blocks(text) });
   }
 
   #run(command) {

@@ -25,6 +25,9 @@ The connection to the server uses the connect URL saved by `/toilet-pi setup` in
 | Enter | Send. While `agy` works, the message joins what it is doing; other agents get it after their turn |
 | Shift+Enter, Ctrl+J | New line |
 | Esc | Stop the agent; messages you had queued return to the input |
+| Ctrl+V, Alt+V | Paste an image from the clipboard. Windows Terminal keeps Ctrl+V for text, so use Alt+V there |
+| @ | Complete a file name from anywhere below the folder; needs [`fd`](https://github.com/sharkdp/fd), like Pi |
+| Tab | Complete a path |
 | Alt+Up | Take queued messages back to edit them |
 | Ctrl+O | Full or short tool output and thinking |
 | Shift+Tab | Next thinking level |
@@ -32,6 +35,8 @@ The connection to the server uses the connect URL saved by `/toilet-pi setup` in
 | Ctrl+C | Clear the input; twice to quit |
 
 `/model`, `/thinking`, `/mode`, `/new`, `/resume`, `/keys`, and `/quit` belong to the chat. Other slash commands go to the agent, and the ones it announces are completed.
+
+Completing a file inserts its path; the file itself is not attached, and the agent reads it if it needs to. A pasted image is sent when its `[image #1]` marker is still in the message.
 
 A permission prompt can be answered in the terminal or on the web; the first answer counts. On the web, reply `yes`, `no`, or `always` (when offered), with the ID shown when several prompts are open.
 
@@ -54,5 +59,5 @@ On Windows, use `node` as the command and the full path of `cli/toilet-pi.js` as
 ## Limits
 
 - The web cannot start ACP sessions or reopen closed ones.
-- Images cannot be attached in the terminal.
+- The web shows a pasted image only as `[image #1]`.
 - Do not open one conversation in two programs at once: agents do not notice, and its history splits.

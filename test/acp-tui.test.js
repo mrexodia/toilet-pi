@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
+import { inflateSync } from "node:zlib";
 import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { AcpSession } from "../acp/session.js";
 import { describeTool } from "../acp/tools.js";
-import { ChatUi } from "../acp/tui.js";
+import { bmpToPng, clipboardImage, imageType } from "../acp/images.js";
+import { ChatUi, findFd } from "../acp/tui.js";
 import { duration, itemView, PermissionPrompt, spread } from "../acp/tui-parts.js";
 
 const agent = fileURLToPath(new URL("./fixtures/acp-agent.js", import.meta.url));
@@ -26,9 +28,9 @@ class FakeTerminal {
   moveBy() {} hideCursor() {} showCursor() {} clearLine() {} clearFromCursor() {} clearScreen() {} setProgress() {} setProgramStatus() {}
 }
 
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const terminal = new FakeTerminal();
-  const ui = new ChatUi({ agentName: "fake", cwd: process.cwd(), terminal });
+  const ui = new ChatUi({ agentName: "fake", cwd: process.cwd(), terminal, ...options });
   const session = new AcpSession({ name: "fake", command: process.execPath, args: [agent], cwd: process.cwd() });
   t.after(async () => { ui.stop(); await session.close(); });
   ui.start();
@@ -120,6 +122,61 @@ test("pickers change settings and reopen conversations", async (t) => {
   terminal.input("\r");
   await sees("earlier answer");
   assert.equal(session.sessionId, "old-1");
+});
+
+test("pasted images go with the message that still names them", async (t) => {
+  const pictures = [{ mimeType: "image/png", data: "AAAA" }, { mimeType: "image/png", data: "BBBB" }, null];
+  const { terminal, type, sees } = await fixture(t, { readImage: async () => pictures.shift() });
+  type("look at ");
+  terminal.input("\x1bv");
+  await sees("[image #1]");
+  terminal.input("\x16");
+  await sees("[image #2]");
+  // Deleting a marker (and the space behind it) leaves its picture out.
+  type("\x7f".repeat("[image #1] ".length));
+  terminal.input("\x1bv");
+  await sees("There is no image on the clipboard");
+  terminal.input("\r");
+  await sees("Saw image/png AAAA");
+  assert.equal(plain(terminal.output).includes("BBBB"), false);
+});
+
+test("@ completes file names below the folder", { skip: findFd() === null && "fd is not installed" }, async (t) => {
+  const { type, terminal, sees } = await fixture(t);
+  type("echo see @acp-agent");
+  await sees("test/fixtures/acp-agent.js");
+  terminal.input("\t");
+  await sees("echo see test/fixtures/acp-agent.js");
+});
+
+/** A 2×2 bitmap: red, green / blue, white. */
+function bitmap(bits, { alpha = 0, topDown = false, masks = false } = {}) {
+  const pixels = [[[0, 0, 255], [0, 255, 0]], [[255, 0, 0], [255, 255, 255]]];
+  const start = masks ? 66 : 54;
+  const rows = (topDown ? pixels : pixels.toReversed()).map((row) => Buffer.concat([Buffer.from(row.flatMap((pixel) => (bits === 32 ? [...pixel, alpha] : pixel))), Buffer.alloc(bits === 32 ? 0 : 2)]));
+  const header = Buffer.alloc(start);
+  header.write("BM");
+  header.writeUInt32LE(start, 10);
+  header.writeUInt32LE(40, 14);
+  header.writeInt32LE(2, 18);
+  header.writeInt32LE(topDown ? -2 : 2, 22);
+  header.writeUInt16LE(1, 26);
+  header.writeUInt16LE(bits, 28);
+  if (masks) { header.writeUInt32LE(3, 30); [0xff0000, 0xff00, 0xff].forEach((mask, index) => header.writeUInt32LE(mask, 54 + index * 4)); }
+  return Buffer.concat([header, ...rows]);
+}
+
+test("clipboard bitmaps become PNGs", async () => {
+  const pixels = (png) => [png[25], inflateSync(png.subarray(41, 41 + png.readUInt32BE(33))).toString("hex")];
+  const rgb = [2, "00ff000000ff00000000ffffffff"];
+  for (const options of [[24], [24, { topDown: true }], [32], [32, { masks: true }]]) assert.deepEqual(pixels(await bmpToPng(bitmap(...options))), rgb);
+  assert.deepEqual(pixels(await bmpToPng(bitmap(32, { alpha: 128 }))), [6, "00ff00008000ff0080000000ff80ffffff80"]);
+  await assert.rejects(bmpToPng(bitmap(24).subarray(0, 60)), /not supported/);
+  const image = await clipboardImage({ getImage: async () => bitmap(24) });
+  assert.equal(image.mimeType, "image/png");
+  assert.equal(imageType(Buffer.from(image.data, "base64")), "image/png");
+  assert.equal(await clipboardImage({ getImage: async () => null }), null);
+  await assert.rejects(clipboardImage({ getImage: async () => Buffer.from("plain text here") }), /not supported/);
 });
 
 test("Ctrl+C clears the input first and needs a second press to quit", async (t) => {
