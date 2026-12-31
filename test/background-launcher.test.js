@@ -228,6 +228,7 @@ test("a real detached RPC stdin keeper survives the launching process exiting", 
   } finally {
     if (childPid && alive(childPid)) process.kill(childPid);
     if (workerPid && alive(workerPid)) process.kill(workerPid);
-    await rm(cwd, { recursive: true, force: true });
+    // Windows can keep a killed process's working directory locked for a moment.
+    await rm(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
