@@ -62,7 +62,8 @@ async function fixture() {
   cleanups.push(() => session.close())
   await session.start()
   await session.open()
-  const hub = new HubRunner({ session, url: `${origin.replace('http', 'ws')}/ws?token=${await createMachineToken(secret, 'test-host')}` })
+  const url = `${origin.replace('http', 'ws')}/ws?token=${await createMachineToken(secret, 'test-host')}`
+  const hub = new HubRunner({ session, url })
   cleanups.push(() => hub.stop())
   await hub.start()
   await vi.waitFor(() => expect(hub.status).toBe('online'), { timeout: 2000 })
@@ -70,7 +71,7 @@ async function fixture() {
   const guid = `acp-${session.sessionId}`
   await web.snapshot(guid)
   const input = (text, inputId = randomUUID()) => { web.send({ type: 'input', sessionGuid: guid, text, inputId }); return inputId }
-  return { session, hub, web, guid, input }
+  return { session, hub, url, web, guid, input }
 }
 
 describe('ACP agents on the hub', () => {
@@ -97,6 +98,28 @@ describe('ACP agents on the hub', () => {
     const { history } = await web.snapshot(guid)
     expect(history.filter(m => m.role === 'assistant').map(m => m.stopReason)).toEqual(['toolUse', 'toolUse', 'toolUse', 'stop', 'stop'])
     expect(groupCollapsedHistory(history).map(group => group.messages?.length ?? group.message.text)).toEqual(['work', 6, 'All done.', 'echo hi', 'You said: hi'])
+  })
+
+  it('hands out what a reconnect leaves behind, page by page', async () => {
+    const { session, hub, url, web, guid } = await fixture()
+    await session.submit({ text: 'many' }).done
+    hub.stop()
+    const again = new HubRunner({ session, url })
+    cleanups.push(() => again.stop())
+    await again.start()
+    await vi.waitFor(() => expect(again.status).toBe('online'), { timeout: 2000 })
+    const snapshot = await web.snapshot(guid)
+    expect(snapshot).toMatchObject({ historyTrimmed: true, earlierHistory: true })
+    expect(snapshot.history).toHaveLength(300)
+    const all = [...snapshot.history]
+    for (let more = true; more;) {
+      const requestId = randomUUID()
+      web.send({ type: 'control_request', operation: 'history', requestId, sessionGuid: guid, before: all[0].entryId, last: 200 })
+      const { data } = await web.find(m => m.type === 'control_response' && m.requestId === requestId)
+      all.unshift(...data.history.messages)
+      more = data.history.hasMore
+    }
+    expect(all.map(m => m.text)).toEqual(['many', ...Array.from({ length: 650 }, (_, i) => `line ${i + 1}`)])
   })
 
   it('answers a permission prompt from the web', async () => {

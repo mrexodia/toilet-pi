@@ -63,6 +63,8 @@ export interface ControlRequest {
   requireSettled?: boolean
   inputId?: string
   since?: string
+  /** Ask for the messages before this entry, with thinking and tool arguments. Needs history_before_v1. */
+  before?: string
   last?: number
 }
 export interface HistoryPage {
@@ -153,6 +155,8 @@ export interface SessionSnapshot {
   busy: boolean
   history: SanitizedMessage[]
   historyTrimmed?: boolean
+  /** The running session can be asked for what historyTrimmed says is missing. */
+  earlierHistory?: boolean
   streamingText: string | null
   streamingThinkingText: string | null
   activeTools: ActiveToolSnapshot[]
@@ -343,6 +347,8 @@ export interface HelloRunnerMessage {
   streamingText?: string | null
   streamingThinkingText?: string | null
   history?: SanitizedMessage[]
+  /** There are earlier messages than the ones in `history`. */
+  historyPartial?: boolean
   updatedAt?: number
 }
 
@@ -750,7 +756,7 @@ export function parseClientMessage(raw: unknown): ClientMessage {
       const op = raw.operation
       const fields: Record<string, string[]> = {
         send: ['sessionGuid', 'text', 'mode', 'inputId', 'requireSettled'], abort: ['sessionGuid'], terminate: ['sessionGuid'],
-        resume: ['sessionGuid'], new: ['hostId', 'cwd', 'runtime', 'launcherSessionGuid'], get_input: ['sessionGuid', 'inputId'], history: ['sessionGuid', 'since', 'last'],
+        resume: ['sessionGuid'], new: ['hostId', 'cwd', 'runtime', 'launcherSessionGuid'], get_input: ['sessionGuid', 'inputId'], history: ['sessionGuid', 'since', 'before', 'last'],
       }
       const allowed = typeof op === 'string' ? fields[op] : undefined
       const valid = allowed && Object.keys(raw).every(k => ['type', 'requestId', 'operation', ...allowed].includes(k)) &&
@@ -763,6 +769,7 @@ export function parseClientMessage(raw: unknown): ClientMessage {
         (raw.launcherSessionGuid === undefined || (isNonEmptyString(raw.launcherSessionGuid) && raw.launcherSessionGuid.length <= 128)) &&
         isOptionalBoolean(raw.requireSettled) &&
         (raw.since === undefined || (isNonEmptyString(raw.since) && raw.since.length <= 128)) &&
+        (raw.before === undefined || (isNonEmptyString(raw.before) && raw.before.length <= 128 && raw.since === undefined)) &&
         (raw.last === undefined || (Number.isInteger(raw.last) && Number(raw.last) > 0 && Number(raw.last) <= 1000))
       return valid ? parsedMessage(raw) : invalidClientMessage(raw, messageType, 'Invalid control request')
     }
@@ -831,6 +838,7 @@ export function parseClientMessage(raw: unknown): ClientMessage {
         !isOptionalNumber(raw.costUsd) ||
         !isOptionalNumber(raw.updatedAt) ||
         !isOptionalBoolean(raw.busy) ||
+        !isOptionalBoolean(raw.historyPartial) ||
         !isOptionalString(raw.streamingText) ||
         !isOptionalString(raw.streamingThinkingText) ||
         (raw.history !== undefined &&

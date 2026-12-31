@@ -52,6 +52,8 @@ let lastSessionUiRefreshAt = 0;
 const SESSION_UI_REFRESH_MIN_INTERVAL_MS = 50;
 const HISTORY_RENDER_CHUNK = 200;
 let historyRenderLimit = HISTORY_RENDER_CHUNK;
+/** The one running request for messages the server no longer has. */
+let earlierRequest = null;
 let collapseLiveTurnDetails = loadStoredBoolean("toilet-pi-collapse-live-turn-details", false);
 
 const bodyEl = document.body;
@@ -532,6 +534,7 @@ function connect() {
 		ws = null;
 		stopExpectingReply();
 		clearPendingLaunchRequests();
+		earlierRequest = null;
 		setConnection(false);
 		if (!opened) {
 			await refreshAuthState({
@@ -669,7 +672,7 @@ function handleMessage(message) {
 				&& !currentSession.streamingText
 				&& !currentSession.streamingThinkingText
 				&& currentSession.activeTools.length === 0;
-			currentSession = normalizeSession(message.session);
+			currentSession = keepEarlierMessages(currentSession, normalizeSession(message.session));
 			hydrateCurrentSessionFromOverview({ authoritative: false });
 			renderSession({ forceScroll: shouldScroll, forceHistory: true });
 			updateHeader();
@@ -709,6 +712,10 @@ function handleMessage(message) {
 			break;
 
 		case "control_response": {
+			if (earlierRequest?.requestId === message.requestId) {
+				receiveEarlierMessages(message);
+				break;
+			}
 			const pendingLaunch = deletePendingLaunchRequest(message.requestId);
 			if (pendingLaunch) {
 				if (!message.success || !message.data?.sessionGuid) {
@@ -1181,6 +1188,7 @@ function attachSession(sessionGuid, context = {}) {
 	currentSessionGuid = sessionGuid;
 	loadDraft(previousSessionGuid);
 	historyRenderLimit = HISTORY_RENDER_CHUNK;
+	earlierRequest = null;
 	lastHistoryRenderKey = null;
 	selectedProjectContext = context.hostId && context.cwd
 		? {
@@ -1281,6 +1289,7 @@ function renderSession({ forceScroll = false, forceHistory = false } = {}) {
 		historyRef: currentSession.history,
 		historyLength: currentSession.history.length,
 		limit: historyRenderLimit,
+		earlier: earlierRequest ? "loading" : canLoadEarlierMessages(),
 		collapseLiveTurnDetails,
 		collapsedLiveWorking: showCollapsedLiveTurnBubble,
 		liveTurnStart: showCollapsedLiveTurnBubble ? currentSession.liveTurnStartHistoryIndex : null,
@@ -1292,6 +1301,7 @@ function renderSession({ forceScroll = false, forceHistory = false } = {}) {
 		|| lastHistoryRenderKey.historyRef !== nextHistoryKey.historyRef
 		|| lastHistoryRenderKey.historyLength !== nextHistoryKey.historyLength
 		|| lastHistoryRenderKey.limit !== nextHistoryKey.limit
+		|| lastHistoryRenderKey.earlier !== nextHistoryKey.earlier
 		|| lastHistoryRenderKey.collapseLiveTurnDetails !== nextHistoryKey.collapseLiveTurnDetails
 		|| lastHistoryRenderKey.collapsedLiveWorking !== nextHistoryKey.collapsedLiveWorking
 		|| lastHistoryRenderKey.liveTurnStart !== nextHistoryKey.liveTurnStart
@@ -1301,6 +1311,7 @@ function renderSession({ forceScroll = false, forceHistory = false } = {}) {
 		messagesHistoryEl.replaceChildren();
 		const { fragments: historyFragments, hiddenCount, totalCount } = renderHistoryFragments(currentSession, summary);
 		if (hiddenCount > 0) messagesHistoryEl.appendChild(renderHistoryLoadMore(hiddenCount, totalCount));
+		else if (canLoadEarlierMessages()) messagesHistoryEl.appendChild(renderLoadEarlier());
 		else if (currentSession.historyTrimmed && totalCount > 0) messagesHistoryEl.appendChild(renderHistoryTrimmedNote());
 		for (const fragment of historyFragments) {
 			messagesHistoryEl.appendChild(fragment);
@@ -1393,6 +1404,68 @@ function renderHistoryTrimmedNote() {
 	row.className = "message-row system history-trimmed";
 	row.textContent = "Earlier messages may be missing here: this session reached the size limit.";
 	return row;
+}
+
+/** The oldest message the running session can be asked about. */
+function oldestEntryId(session) {
+	return session.history.find((message) => message.entryId)?.entryId || null;
+}
+
+function canLoadEarlierMessages() {
+	return !!(currentSession.historyTrimmed && currentSession.earlierHistory && currentSession.owner && oldestEntryId(currentSession));
+}
+
+function renderLoadEarlier() {
+	const row = document.createElement("div");
+	row.className = "message-row system";
+	const button = document.createElement("button");
+	button.type = "button";
+	button.className = "load-older";
+	button.disabled = !!earlierRequest;
+	button.textContent = earlierRequest ? "Loading…" : "Load earlier messages";
+	button.onclick = () => {
+		if (earlierRequest) return;
+		const request = { requestId: createId(), sessionGuid: currentSessionGuid, before: oldestEntryId(currentSession) };
+		if (!send({ type: "control_request", operation: "history", ...request, last: HISTORY_RENDER_CHUNK })) {
+			showNotice("Not connected to server", "error");
+			return;
+		}
+		earlierRequest = request;
+		renderSession();
+	};
+	row.appendChild(button);
+	return row;
+}
+
+function receiveEarlierMessages(message) {
+	const { before } = earlierRequest;
+	earlierRequest = null;
+	const page = message.data?.history;
+	if (!message.success || !page) {
+		showNotice(message.error?.message || "Could not load earlier messages", "error");
+	} else if (oldestEntryId(currentSession) === before) {
+		const count = page.messages.length;
+		currentSession.history = [...page.messages, ...currentSession.history];
+		currentSession.historyTrimmed = page.hasMore;
+		if (Number.isInteger(currentSession.liveTurnStartHistoryIndex)) currentSession.liveTurnStartHistoryIndex += count;
+		historyRenderLimit += count;
+	}
+	const previousHeight = messagesEl.scrollHeight;
+	renderSession();
+	requestAnimationFrame(() => {
+		messagesEl.scrollTop += messagesEl.scrollHeight - previousHeight;
+	});
+}
+
+/** A new snapshot of the same session only has what the server kept. */
+function keepEarlierMessages(previous, next) {
+	const first = next.history[0]?.entryId;
+	const index = first && previous.sessionGuid === next.sessionGuid ? previous.history.findIndex((message) => message.entryId === first) : -1;
+	if (index > 0) {
+		next.history = [...previous.history.slice(0, index), ...next.history];
+		next.historyTrimmed = previous.historyTrimmed;
+	}
+	return next;
 }
 
 function renderHistoryLoadMore(hiddenCount, totalCount) {
@@ -2617,6 +2690,7 @@ function normalizeSession(session) {
 		busy: !!session?.busy,
 		history: Array.isArray(session?.history) ? session.history : [],
 		historyTrimmed: !!session?.historyTrimmed,
+		earlierHistory: !!session?.earlierHistory,
 		streamingText: typeof session?.streamingText === "string" ? session.streamingText : null,
 		streamingThinkingText: typeof session?.streamingThinkingText === "string" ? session.streamingThinkingText : null,
 		activeTools: Array.isArray(session?.activeTools) ? session.activeTools : [],

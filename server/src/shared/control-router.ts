@@ -122,11 +122,12 @@ export function createControlRouter(deps: {
     if (request.launcherSessionGuid && deps.session(request.launcherSessionGuid)?.hostId !== hostId) {
       return error(client, request, 'invalid_launcher', 'The preferred launcher must be a known session on the requested host')
     }
-    const target = launching ? (hostId ? deps.launcher(hostId, request.operation === 'new', request.launcherSessionGuid) : null) : request.operation === 'history' ? runner || host : runner
+    const target = launching ? (hostId ? deps.launcher(hostId, request.operation === 'new', request.launcherSessionGuid) : null) : request.operation === 'history' && !request.before ? runner || host : runner
     if (!target) return error(client, request, 'inactive', launching
       ? request.operation === 'new' ? 'No connected supervisor or launch-capable runner on this host' : 'Inactive resume requires a connected host supervisor'
       : 'Required runner or host is not connected')
-    if (!launching && !deps.capable(target, request.operation === 'history' ? 'history_v1' : 'input_tracking_v1')) {
+    // A runner that does not know `before` would ignore it and answer with its newest messages.
+    if (!launching && !deps.capable(target, request.operation !== 'history' ? 'input_tracking_v1' : request.before ? 'history_before_v1' : 'history_v1')) {
       return error(client, request, 'unsupported', 'Target does not support this operation')
     }
     if (launching && request.operation === 'resume' && [...pending.values()].some(p => p.request.operation === 'resume' && p.request.sessionGuid === request.sessionGuid)) {
@@ -160,6 +161,9 @@ export function createControlRouter(deps: {
         ...(m.role === 'assistant' ? { stopReason: m.stopReason } : {}),
         ...(m.role === 'toolResult' ? { toolName: m.toolName, isError: m.isError } : {}),
         ...(m.role === 'toolResult' && m.isNotification ? { isNotification: true } : {}),
+        // These messages go in front of a snapshot, so they carry what a snapshot does.
+        ...(p.request.before ? { ...(m.role === 'user' ? { remoteInputId: m.remoteInputId } : {}), ...(m.role === 'assistant' ? { thinkingText: m.thinkingText } : {}),
+          ...(m.role === 'toolResult' ? { toolCallId: m.toolCallId, durationMs: m.durationMs, args: m.args, details: m.details } : {}) } : {}),
       } as typeof m)),
     } } : { sessionGuid: p.request.sessionGuid, status: 'requested' })
   }

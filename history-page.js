@@ -161,6 +161,35 @@ export function buildHistoryPage(entries, { source = "runtime-branch", complete 
   };
 }
 
+/**
+ * The messages right before `before`, for a reader that has the rest. Takes messages in the form of the hello, and
+ * keeps thinking and tool arguments: they continue what the reader already shows.
+ */
+export function buildEarlierPage(messages, { source = "runtime-branch", leafId = null, before, last = 100 } = {}) {
+  if (!Number.isInteger(last) || last < 1 || last > 1000) throw new Error("Invalid history limit");
+  const end = messages.findIndex((message) => message.entryId === before);
+  if (end < 0) throw Object.assign(new Error("The session no longer has that message"), { code: "cursor_not_found" });
+  const fits = historyPageBudget(source, leafId);
+  const page = [];
+  let truncated = false;
+  for (let i = end - 1; i >= 0 && page.length < last; i -= 1) {
+    let message = messages[i];
+    try {
+      if (!fits(message, null)) break;
+    } catch {
+      // Larger than a page of its own: go on without the parts that can be this big.
+      const { args, details, thinkingText, ...rest } = message;
+      message = { ...rest, text: truncateUtf8(rest.text).text };
+      truncated = true;
+      fits(message, null);
+    }
+    page.push(message);
+  }
+  page.reverse();
+  const hasMore = end > page.length;
+  return { source, sanitized: true, complete: !hasMore && !truncated, truncated, leafId, nextCursor: null, hasMore, messages: page };
+}
+
 /** Pi restores its persisted leaf to the last entry. An in-memory navigation
  * without an append is not persisted; only the live runner can report that leaf.
  */

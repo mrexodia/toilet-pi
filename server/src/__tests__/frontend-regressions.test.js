@@ -48,6 +48,57 @@ function createUiFixture() {
   return { dom, w }
 }
 
+describe('earlier messages', () => {
+  const message = (n) => ({ entryId: `m${n}`, role: 'assistant', text: `text ${n}`, stopReason: 'stop' })
+  const button = (w) => [...w.document.querySelectorAll('button.load-older')].map(b => [b.textContent, b.disabled])
+  const texts = (w) => w.__test.getCurrentSession().history.map(m => m.entryId)
+  const open = (history, extra = {}) => {
+    const { dom, w } = createUiFixture()
+    w.__test.setup([{ hostId: 'h1', connected: true, sessions: [{ sessionGuid: 's1', cwd: '/r', owner: 'interactive' }] }])
+    const snapshot = (history, extra) => w.__test.handleMessage({ type: 'session_snapshot', session: { sessionGuid: 's1', owner: 'interactive', history, ...extra } })
+    snapshot(history, { historyTrimmed: true, earlierHistory: true, ...extra })
+    const answer = (fields) => w.__test.handleMessage({ type: 'control_response', requestId: w.__sent.findLast(m => m.operation === 'history').requestId, ...fields })
+    return { dom, w, snapshot, answer, click: () => w.document.querySelector('button.load-older').click() }
+  }
+
+  it('are fetched on demand, put in front, and survive a new snapshot', () => {
+    const { dom, w, snapshot, answer, click } = open([message(5), message(6)])
+    try {
+      expect(button(w)).toEqual([['Load earlier messages', false]])
+      click(); click()
+      expect(button(w)).toEqual([['Loading…', true]])
+      expect(w.__sent.filter(m => m.operation === 'history')).toMatchObject([{ sessionGuid: 's1', before: 'm5' }])
+      answer({ success: true, data: { history: { hasMore: true, messages: [message(3), message(4)] } } })
+      expect(texts(w)).toEqual(['m3', 'm4', 'm5', 'm6'])
+      expect(button(w)).toEqual([['Load earlier messages', false]])
+      // Such as after a reconnect.
+      snapshot([message(6), message(7)], { historyTrimmed: true, earlierHistory: true })
+      expect(texts(w)).toEqual(['m3', 'm4', 'm5', 'm6', 'm7'])
+      click()
+      answer({ success: true, data: { history: { hasMore: false, messages: [message(1), message(2)] } } })
+      expect(texts(w)).toHaveLength(7)
+      expect(button(w)).toEqual([])
+      expect(w.document.querySelector('.history-trimmed')).toBeNull()
+      // An agent that restarted has other IDs: start over.
+      snapshot([{ ...message(1), entryId: 'other' }])
+      expect(texts(w)).toEqual(['other'])
+    } finally { dom.window.close() }
+  })
+
+  it('can be asked for again after a failure, and keep the note when nobody can answer', () => {
+    const { dom, w, snapshot, answer, click } = open([message(5)])
+    try {
+      click()
+      answer({ success: false, error: { code: 'timeout', message: 'Too slow' } })
+      expect(button(w)).toEqual([['Load earlier messages', false]])
+      expect(texts(w)).toEqual(['m5'])
+      snapshot([message(5)], { historyTrimmed: true })
+      expect(button(w)).toEqual([])
+      expect(w.document.querySelector('.history-trimmed')).not.toBeNull()
+    } finally { dom.window.close() }
+  })
+})
+
 describe('frontend UI & PWA regressions', () => {
   it('orders chats across hosts and groups projects by their newest message', () => {
     const { dom, w } = createUiFixture()

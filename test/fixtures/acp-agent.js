@@ -52,6 +52,7 @@ async function prompt({ sessionId, prompt: blocks }) {
         if (cancelled) return { stopReason: "cancelled" };
         if (mine === 1 && queuedSteer > 0) return { stopReason: "end_turn" };
         break;
+      case "many": for (let i = 1; i <= 650; i++) say(sessionId, `line ${i}`, `many-${i}`); break;
       case "work": {
         const think = (step) => update(sessionId, "agent_thought_chunk", { content: { type: "text", text: `Thought ${step}.` }, messageId: `step-${stepId}-${step}` });
         const tool = (step) => update(sessionId, "tool_call", { toolCallId: `work-${stepId}-${step}`, kind: "execute", title: "ls", rawInput: { CommandLine: "ls" }, status: "completed", rawOutput: { output: "a.txt", exit_code: 0 } });

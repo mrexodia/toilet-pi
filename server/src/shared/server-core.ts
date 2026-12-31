@@ -789,7 +789,7 @@ export function createServerCore(
     const hasHistory = Array.isArray(message.history)
     if (hasHistory) {
       const limited = limitHistoryByBytes(message.history!, maxSessionHistoryBytes)
-      session.historyTrimmed = wasTrimmed(limited)
+      session.historyTrimmed = wasTrimmed(limited) || message.historyPartial === true
       session.history = limited.history
       session.historyBytes = limited.bytes
       if (limited.dropped > 0) {
@@ -1231,6 +1231,7 @@ export function createServerCore(
   function buildSessionSnapshot(sessionGuid: string | null): SessionSnapshot {
     const session = getKnownSession(sessionGuid)
     if (!session) return buildEmptySessionSnapshot(sessionGuid)
+    const owner = getOwnerConnection(session)
 
     return {
       sessionGuid: session.sessionGuid,
@@ -1247,6 +1248,7 @@ export function createServerCore(
       busy: session.busy,
       history: session.history,
       ...(session.historyTrimmed ? { historyTrimmed: true } : {}),
+      ...(session.historyTrimmed && owner && runnerCapabilities.get(owner)?.has('history_before_v1') ? { earlierHistory: true } : {}),
       ...(session.configuration ? { configuration: session.configuration } : {}),
       streamingText: session.streamingText,
       streamingThinkingText: session.streamingThinkingText,

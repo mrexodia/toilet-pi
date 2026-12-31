@@ -5,7 +5,7 @@
 
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import { buildHistoryPage } from "../history-page.js";
+import { buildEarlierPage, buildHistoryPage } from "../history-page.js";
 import { createRunnerConnection } from "../runner-socket.js";
 import { buildConnectUrl, parseToiletPiInput, readToiletPiConfig, redactUrlTokens } from "../toilet-pi-config.js";
 import { launchAgent } from "./launch.js";
@@ -197,13 +197,13 @@ export class HubRunner {
     this.#contextWindow = session.usage.size;
     this.#connection.send({
       type: "hello", role: "interactive",
-      capabilities: ["input_tracking_v1", "history_v1", "agent_settled_v1", ...(session.option("model") ? ["model_control_v1"] : []), ...(this.#canLaunch ? ["launch_new_v1"] : [])],
+      capabilities: ["input_tracking_v1", "history_v1", "history_before_v1", "agent_settled_v1", ...(session.option("model") ? ["model_control_v1"] : []), ...(this.#canLaunch ? ["launch_new_v1"] : [])],
       hostId: process.env.TOILET_PI_HOST_ID || hostname(), hostname: hostname(), launchRequestId: this.#launchId,
       sessionGuid: this.#guid, sessionFile: null, sessionName: session.name ?? session.agentName, cwd: session.cwd,
       model: configuration.modelId, configuration,
       contextWindowTokens: session.usage.size, contextTokens: session.usage.used, costUsd: session.usage.cost,
       busy: session.busy, streamingText: open ? cap(open.text) : null, streamingThinkingText: open ? cap(open.thinking) : null,
-      history, updatedAt: Date.now(),
+      history, ...(history.length < this.#messages.length ? { historyPartial: true } : {}), updatedAt: Date.now(),
     });
     for (const item of session.items) if (item.type === "tool" && !item.done) this.#toolStart(item);
     for (const prompt of session.queue) this.#emit({ type: "queued_input_add", queuedInput: { inputId: prompt.inputId, text: cap(prompt.text), timestamp: prompt.at } });
@@ -380,7 +380,8 @@ export class HubRunner {
     }
   }
 
-  #historyPage({ since, last }) {
+  #historyPage({ since, before, last }) {
+    if (typeof before === "string") return buildEarlierPage(this.#messages, { leafId: this.#messages.at(-1)?.entryId ?? null, before, last });
     const rows = this.#messages.map((message) => ({
       type: "message", id: message.entryId, ...(message.timestamp ? { timestamp: new Date(message.timestamp).toISOString() } : {}),
       message: {

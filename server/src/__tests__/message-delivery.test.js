@@ -67,6 +67,38 @@ describe('session names', () => {
   })
 })
 
+describe('earlier history', () => {
+  const ask = async (hub, before) => {
+    await hub.send('web', { type: 'control_request', operation: 'history', requestId: `r-${before}`, sessionGuid: SESSION, before, last: 5 })
+    return hub.received('web').findLast(m => m.type === 'control_response')
+  }
+  const history = [{ entryId: 'm5', role: 'user', text: 'five' }]
+
+  it('is offered and fetched, with tool details, when the runner can page backwards', async () => {
+    const hub = await createHub()
+    await hub.runner('pi-2', { history, historyPartial: true, capabilities: ['history_v1', 'history_before_v1'] })
+    expect(await hub.snapshot()).toMatchObject({ historyTrimmed: true, earlierHistory: true })
+    await ask(hub, 'm5')
+    const command = hub.received('pi-2').findLast(m => m.type === 'control_command')
+    expect(command).toMatchObject({ operation: 'history', before: 'm5', last: 5 })
+    const messages = [{ entryId: 'm3', role: 'assistant', text: '', thinkingText: 'hm', stopReason: 'toolUse' }, { entryId: 'm4', role: 'toolResult', toolCallId: 't', toolName: 'read', text: 'x', isError: false, args: { path: 'a' }, durationMs: 3 }]
+    await hub.send('pi-2', { type: 'control_response', requestId: command.requestId, success: true, data: { history: { source: 'runtime-branch', sanitized: true, complete: false, truncated: false, leafId: null, nextCursor: null, hasMore: true, messages } } })
+    expect(hub.received('web').findLast(m => m.type === 'control_response').data.history).toMatchObject({ hasMore: true, messages })
+    // Nothing of it stays on the server.
+    expect((await hub.snapshot()).history).toHaveLength(1)
+  })
+
+  it('is refused for runners that would answer with their newest messages instead', async () => {
+    const hub = await createHub()
+    await hub.runner('pi-2', { history, historyPartial: true, capabilities: ['history_v1'] })
+    const snapshot = await hub.snapshot()
+    expect(snapshot.historyTrimmed).toBe(true)
+    expect(snapshot.earlierHistory).toBeUndefined()
+    expect(await ask(hub, 'm5')).toMatchObject({ success: false, error: { code: 'unsupported' } })
+    expect(hub.received('pi-2').some(m => m.type === 'control_command')).toBe(false)
+  })
+})
+
 describe('notices', () => {
   it('reach only pages viewing the affected session or host, and closing a session is not an error', async () => {
     const hub = await createHub()
