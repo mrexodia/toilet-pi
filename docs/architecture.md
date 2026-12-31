@@ -1,6 +1,6 @@
 # Toilet-Pi Architecture
 
-This document describes how Toilet-Pi is implemented across the hub server, shared runner engine, host supervisor, orchestration CLI, third-party agent bridges (Claude Code and OpenCode), and `optchat`.
+This document describes how Toilet-Pi is implemented across the hub server, shared runner engine, host supervisor, orchestration CLI, third-party agent bridges (Claude Code, OpenCode, and ACP agents), and `optchat`.
 
 For installation and day-to-day usage, see [README.md](../README.md).
 
@@ -67,6 +67,7 @@ flowchart TB
 | **Orchestration CLI** | `cli/` | Plain-text CLI (`main.js`, `toilet-pi.js`), WebSocket client (`client.js`), and server-bound credential store (`auth.js`). |
 | **Claude Code plugin** | `.claude-plugin/` | MCP stdio channel server (`start.js`, `mcp.js`, `bridge.js`), hook CLI (`hook.js`), authenticated local IPC (`ipc.js`), and JSONL transcript tailer (`transcript.js`). |
 | **OpenCode plugin** | `opencode/` | Server plugin & per-session bridges (`server/index.ts`, `server/adapter.js`, `server/history.js`), RPC contract (`contract.ts`, `rpc.ts`), and TUI/GUI tab-lease reporters (`tui.ts`, `gui.js`, `gui.cjs`, `tabs.js`). |
+| **ACP agents** | `acp/` | Agent process and conversation (`session.js`, `rpc.js`), tool mapping (`tools.js`, `diff.js`), hub runner (`hub.js`), terminal chat (`tui.js`, `tui-parts.js`), and ACP front for editors (`stdio.js`). |
 | **Durable tree-memory agent** | `optchat/` | Standalone `pi-durable` SQLite agent (`src/host.ts`, `src/optchat/*`), hub runner (`src/runner.ts`), multi-agent hub orchestrator (`src/orchestrate.ts`), request recorder (`src/requests.ts`), and read-only visualizer (`src/viz/*`). |
 | **Utility scripts** | `scripts/` | Scheduled Pi OAuth refresher (`pi-refresh-auth.py`). |
 
@@ -264,6 +265,13 @@ Shared by `toilet-pi.ts`, `supervisor.js`, `.claude-plugin/bridge.js`, `opencode
 - **Three exported surfaces ([`package.json`](../package.json)):** Server plugin (`.` → [`opencode/server/index.ts`](../opencode/server/index.ts)), portable JSON-Schema RPC contract (`./rpc` → [`opencode/contract.ts`](../opencode/contract.ts)), TUI plugin (`./tui` → [`opencode/tui.ts`](../opencode/tui.ts)), and esbuild-bundled browser GUI plugin (`./gui-experimental` → [`opencode/gui.cjs`](../opencode/gui.cjs)).
 - **Tab-lease mirroring ([`tabs.js`](../opencode/tabs.js), [`adapter.js`](../opencode/server/adapter.js)):** Because an OpenCode server holds many sessions in a directory, `tui.ts` and `gui.js` run `startTabReporter`, polling open tabs every 1s and renewing `openTabs` RPC leases every 15s (120s server TTL). `OpenCodeToiletPiAdapter` maintains one `SessionBridge` WebSocket per viewed tab plus any remotely launched session (`metadata.toiletPiLaunchRequestId`), tearing down bridges when the last tab closes or its lease expires.
 - **History projection ([`history.js`](../opencode/server/history.js)):** Projects OpenCode user, assistant, reasoning, tool, shell, synthetic background-shell, and compaction rows with cycle-safe structured-data budgets (depth 6, 50 keys/items, 4 KiB/string, 16 KiB total), reuses `historyPageBudget` (900 KiB), and always reports `complete: false` because active OpenCode context may be compacted.
+
+### ACP Agents (`acp/`)
+- **One owner, several views ([`session.js`](../acp/session.js)):** Two processes on one ACP session fork its history without noticing, so `AcpSession` owns the only agent process. The terminal chat, an editor, and the web submit prompts and answer permissions through it and follow its events. The first permission answer wins; the other views close theirs.
+- **Own prompt queue:** ACP leaves a second `session/prompt` during a turn undefined, so prompts wait for the turn to end. Antigravity is the exception: it takes them into the running turn, answers the earlier request immediately, and finishes under the last one, so a turn ends with its last open request.
+- **Hub runner ([`hub.js`](../acp/hub.js)):** Speaks the existing runner protocol, so servers need no update. Tool calls are mapped to Pi's `bash`, `read`, `write`, and `edit` shapes, permission prompts travel as chat messages, and the hub session is `acp-<ACP session ID>`. A runner connection belongs to one session, so opening another conversation reconnects.
+- **Editor front ([`stdio.js`](../acp/stdio.js)):** Passes requests and updates through unchanged. Reading pauses after each response ([`rpc.js`](../acp/rpc.js)), so updates about a new session cannot overtake the response that names it. Web messages are announced with `user_message_chunk` and `_qwencode/start_turn`/`end_turn`, which Tern shows as a turn; since Tern ignores user messages during a turn, web messages wait for the next one.
+- **Untrusted output ([`tools.js`](../acp/tools.js)):** Agent text is stripped of escape sequences and control characters before it reaches the terminal. Keys typed while a permission prompt appears go to the input, not the prompt.
 
 ---
 

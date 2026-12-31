@@ -2,7 +2,7 @@
 
 ![Toilet-Pi on a desktop: the session list next to a live transcript with a diff and test results](docs/images/desktop.png)
 
-Control your [pi](https://github.com/earendil-works/pi), OMP, OpenCode, Claude Code, and Optchat sessions across all your machines from one mobile-friendly web UI or CLI.
+Control your [pi](https://github.com/earendil-works/pi), OMP, OpenCode, Claude Code, Antigravity (`agy`), and Optchat sessions across all your machines from one mobile-friendly web UI or CLI.
 
 Watch active work live, send prompts, answer permission prompts, switch models and thinking levels, abort runs, resume inactive sessions in the background, or start new sessions in existing project folders, without moving session files or model credentials off your computers.
 
@@ -13,7 +13,7 @@ Watch active work live, send prompts, answer permission prompts, switch models a
 ```mermaid
 flowchart LR
     UI["Web UI (PWA) & CLI"] <--> Hub["Central Toilet-Pi Server\n(Node.js or Cloudflare Workers)"]
-    Hub <--> Runners["Agent Integrations\npi / OMP / OpenCode / Claude Code / Optchat"]
+    Hub <--> Runners["Agent Integrations\npi / OMP / OpenCode / Claude Code / ACP agents / Optchat"]
     Hub <--> Sup["Optional Host Supervisor\n(inactive pi/OMP discovery & resume)"]
 ```
 
@@ -25,6 +25,7 @@ Each machine connects **outbound** to the central Toilet-Pi server, no inbound p
 - **Pi & OMP:** live interactive sessions, seamless takeover between background and local TUI, model/thinking selection, new background sessions from the browser or CLI, and optional supervisor discovery/resume for inactive sessions
 - **OpenCode V2:** native mirroring of open TUI/Desktop tabs, persisted remote prompts (`steer`/`follow-up`), permission replies, model variants, history, abort, archive, and launching new sessions
 - **Claude Code:** live mirroring, remote prompts, tool permission replies, abort, and close via the bundled plugin ([.claude-plugin/README.md](.claude-plugin/README.md))
+- **ACP agents:** a terminal chat for Antigravity (`agy`) and other agents that speak the [Agent Client Protocol](https://agentclientprotocol.com), mirrored to the web with prompts, permission replies, and model selection ([docs/acp.md](docs/acp.md))
 - **Optchat:** a long-running, never-ending-memory agent with a binary-tree summary view, visualizer, and built-in tools to orchestrate your other Toilet-Pi sessions ([optchat/README.md](optchat/README.md))
 - **Orchestration CLI:** plain-text CLI with saved login, scoped orchestrator tokens, tracked dispatch, settlement waits, model/thinking control, and branch-aware history ([docs/cli.md](docs/cli.md))
 
@@ -32,7 +33,7 @@ Each machine connects **outbound** to the central Toilet-Pi server, no inbound p
 
 - Node.js 22.19 or newer
 - Git
-- At least one supported coding agent: [`pi`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent), OMP, OpenCode V2, or Claude Code
+- At least one supported coding agent: [`pi`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent), OMP, OpenCode V2, Claude Code, or an ACP agent such as `agy`
 
 ## Quick start
 
@@ -117,6 +118,14 @@ claude --dangerously-load-development-channels plugin:toilet-pi@mrexodia
 
 See [.claude-plugin/README.md](.claude-plugin/README.md) for full setup and options.
 
+#### Antigravity (`agy`) and other ACP agents
+
+```bash
+npx toilet-pi acp agy
+```
+
+This opens a chat with the agent in your terminal and shows the same conversation on your Toilet-Pi server, using the connect URL saved by `/toilet-pi setup` or `TOILET_PI_SERVER_URL`. Add `--headless` to use it from the web only. See [docs/acp.md](docs/acp.md).
+
 #### Optchat (long-running orchestrator agent)
 
 Optchat is a standalone durable agent included in this repo that maintains a never-ending chat compressed into a binary tree of summaries, runs as a session on your Toilet-Pi hub, and can delegate work to your other connected agents:
@@ -148,7 +157,7 @@ In the web UI you can:
 - Watch live streaming output, thinking blocks, tool calls/diffs, token usage, and cost
 - Send prompts, queue messages while busy, abort runs, or close/archive sessions
 - Expand **Session model / thinking** to inspect and change the active session's model and thinking level
-- Reply to OpenCode (`yes|always|no <id>`) and Claude Code (`yes|no [id]`) permission prompts directly in chat
+- Reply to OpenCode (`yes|always|no <id>`), Claude Code (`yes|no [id]`), and ACP agent (`yes|no|always [id]`) permission prompts directly in chat
 - Install the UI as a mobile or desktop PWA (instructions inside **Machine setup**)
 
 Inside Pi, OMP, or OpenCode TUI:
@@ -248,6 +257,7 @@ Server state is held in memory and rebuilt automatically as machines and session
 - [Architecture & implementation](docs/architecture.md)
 - [CLI & orchestration protocol](docs/cli.md)
 - [Claude Code plugin](.claude-plugin/README.md)
+- [ACP agents](docs/acp.md)
 - [Optchat durable agent](optchat/README.md)
 - [Scheduled Pi OAuth refresh](scripts/pi-refresh-auth.md)
 

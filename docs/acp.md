@@ -1,0 +1,56 @@
+# ACP agents
+
+`toilet-pi acp` runs a coding agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com) and mirrors its conversation to your Toilet-Pi server.
+
+```bash
+toilet-pi acp agy                                       # Antigravity in this terminal and on the web
+toilet-pi acp agy --continue                            # carry on with the latest conversation in this directory
+toilet-pi acp agy --resume                              # choose an earlier one
+toilet-pi acp agy --model gemini-helium --effort low
+toilet-pi acp agy --headless                            # web only, until Ctrl+C
+toilet-pi acp agy -- --dangerously-skip-permissions     # arguments for the agent itself
+toilet-pi acp -- my-agent --acp                         # any other ACP agent
+```
+
+`agy`, `opencode`, and `omp` are known by name. Sign in with the agent's own program first. `toilet-pi acp --help` lists all options.
+
+The connection to the server uses the connect URL saved by `/toilet-pi setup` in Pi, or `TOILET_PI_SERVER_URL`. The chat works without a server; `--no-hub` never connects.
+
+## Terminal
+
+| Key | Action |
+| --- | --- |
+| Enter | Send. While `agy` works, the message joins what it is doing; other agents get it after their turn |
+| Shift+Enter, Ctrl+J | New line |
+| Esc | Stop the agent; messages you had queued return to the input |
+| Alt+Up | Take queued messages back to edit them |
+| Ctrl+O | Full or short tool output and thinking |
+| Shift+Tab | Next thinking level |
+| Ctrl+L | Choose the model |
+| Ctrl+C | Clear the input; twice to quit |
+
+`/model`, `/thinking`, `/mode`, `/new`, `/resume`, `/keys`, and `/quit` belong to the chat. Other slash commands go to the agent, and the ones it announces are completed.
+
+A permission prompt can be answered in the terminal or on the web; the first answer counts. On the web, reply `yes`, `no`, or `always` (when offered), with the ID shown when several prompts are open.
+
+## Tern and editors
+
+When its stdin and stdout are pipes, the same command is an ACP agent. Anything that can start a custom ACP agent can use it, and the web sees that conversation too. For [Tern](https://github.com/stencil-hq/tern), add this to its settings and run `tern acp toilet-agy`:
+
+```json
+{
+  "agents": {
+    "custom": [
+      { "id": "toilet-agy", "name": "agy via Toilet-Pi", "command": "toilet-pi", "args": ["acp", "agy"] }
+    ]
+  }
+}
+```
+
+On Windows, use `node` as the command and the full path of `cli/toilet-pi.js` as the first argument if the command is not found. If an editor opens several conversations in one process, only the first is mirrored.
+
+## Limits
+
+- The web cannot start ACP sessions or reopen closed ones.
+- Images cannot be attached in the terminal.
+- Do not open one conversation in two programs at once: agents do not notice, and its history splits.

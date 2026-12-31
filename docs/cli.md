@@ -38,6 +38,8 @@ Admin authentication uses `/auth/login`, then a cookie and matching WebSocket Or
 
 Use updated servers/extensions/supervisors in an isolated environment first. Do not reload an actively used session merely to try new commands. Older peers return `unsupported`; there is no fallback to uncorrelated mutation messages.
 
+`toilet-pi acp` is separate from the rest of this CLI: it runs a coding agent and uses the machine connect URL, not the login above. See [acp.md](acp.md).
+
 ## Discovery and selection
 
 ```text
