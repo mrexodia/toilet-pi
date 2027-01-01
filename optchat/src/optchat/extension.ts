@@ -3,8 +3,9 @@
  * the frozen view of its turn, the hook that clips tool output, and the build task.
  */
 
-import type { Context } from "@earendil-works/chord";
-import { type Message, Type } from "@earendil-works/pi-ai";
+import type { Context } from "@earendil-works/chord/context";
+import type { Message } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import {
 	type ConversationId,
 	defineExtension,
@@ -75,7 +76,7 @@ const zoomTool = defineTool({
 		const id = Math.floor(args.id);
 		const n = args.n ?? 1;
 		const ok = Number.isSafeInteger(id) && isPowerOfTwo(n) && id >= 0 && id % n === 0 && id + n <= chat.count;
-		const reply = (text: string) => ({ content: [{ type: "text" as const, text }] });
+		const reply = (text: string) => ({ output: [{ type: "text" as const, text }] });
 		if (!ok) {
 			const names = roots(chat.count).map(ref).join(", ");
 			return reply(
@@ -107,7 +108,7 @@ const dateTool = defineTool({
 	execute: async (args, api, context) => {
 		const record = await api.snapshot(MessageDoc, api.conversationId, String(Math.floor(args.id)), context);
 		const text = record === undefined ? `No message ${args.id}.` : new Date(record.date).toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC");
-		return { content: [{ type: "text" as const, text }] };
+		return { output: [{ type: "text" as const, text }] };
 	},
 });
 
@@ -163,14 +164,14 @@ export function optchatExtension(options: { home: string }): Extension {
 			hook(ToolTask, {
 				/** A tool's output is clipped to its head and tail, 30,000 characters in all. zoom's pages are already sized. */
 				afterTool: (call, result) => {
-					if (call.name === "zoom" || call.name === "date" || result.content === undefined) return undefined;
+					if (call.name === "zoom" || call.name === "date" || result.output === undefined) return undefined;
 					let changed = false;
-					const content = result.content.map((block) => {
+					const output = result.output.map((block) => {
 						if (block.type !== "text" || block.text.length <= 30_000) return block;
 						changed = true;
 						return { ...block, text: clip(block.text) };
 					});
-					return changed ? { ...result, content } : undefined;
+					return changed ? { ...result, output } : undefined;
 				},
 			}),
 		],

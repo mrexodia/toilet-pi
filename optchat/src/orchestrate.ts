@@ -7,7 +7,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { defineExtension, defineTask, defineTool, type Extension, LiveDoc, ResetEntry } from "@earendil-works/pi-durable";
 import { createAuthStore, resolveCredentials } from "../../cli/auth.js";
 import { ControlError, type HubHost, type HubSession, ToiletPiClient } from "../../cli/client.js";
@@ -83,11 +83,11 @@ function label(found: Found): string {
 }
 
 function reply(text: string) {
-	return { content: [{ type: "text" as const, text }] };
+	return { output: [{ type: "text" as const, text }] };
 }
 
 type ReporterInput = { sessionGuid: string; name: string; inputId: string; task: string };
-type ReporterState = { phase: "wait"; attempt: number } | { phase: "report"; text: string };
+type ReporterState = { phase: "wait"; attempt: number } | { phase: "report"; text: string; tries?: number };
 
 function unknownOutcome(name: string, inputId: string): string {
 	return `[${name}] report: the outcome of input ${inputId} is unknown (tracking was lost or expired, or the session disconnected). The task may already have executed; read the session's history to see what happened. Do not automatically resend it.`;
@@ -135,8 +135,7 @@ export const Reporter = defineTask<ReporterInput, ReporterState, null>({
 					// A timeout or a disconnect: try again from a new checkpoint, with a little patience.
 					const attempt = task.state.checkpoint.attempt;
 					runtime.report(new Error(`reporter for ${name}: ${error instanceof Error ? error.message : String(error)} (attempt ${attempt})`));
-					await runtime.commit(() => ({ status: "running", checkpoint: { phase: "wait", attempt: attempt + 1 } }), context);
-					await runtime.sleep(runtime.now() + Math.min(60_000, 1000 * 2 ** Math.min(attempt, 6)), context);
+					await runtime.sleepUntil(runtime.now() + Math.min(60_000, 1000 * 2 ** Math.min(attempt, 6)), { phase: "wait", attempt: attempt + 1 }, context);
 					return;
 				}
 			} finally {
@@ -145,16 +144,15 @@ export const Reporter = defineTask<ReporterInput, ReporterState, null>({
 			await runtime.commit(() => ({ status: "running", checkpoint: { phase: "report", text: text! } }), context);
 		},
 		report: async (task, runtime, context) => {
-			const text = task.state.checkpoint.text;
+			const { text, tries = 0 } = task.state.checkpoint;
 			const main = (await runtime.conversation(runtime.conversationId, context))!;
 			const busy = (await runtime.snapshot(LiveDoc, runtime.conversationId, context))?.run !== undefined;
 			if (!busy) {
-				// Like a typed turn: wait a little for the tree, then freeze the view and reset if still idle.
-				for (let k = 0; k < 30; k++) {
-					if ((await runtime.snapshot(LiveDoc, runtime.conversationId, context))?.run !== undefined) break;
-					const chat = await runtime.snapshot(ChatDoc, runtime.conversationId, context);
-					if (chat === undefined || first(chat) >= chat.count) break;
-					await runtime.sleep(runtime.now() + 1000, context);
+				// Like a typed turn: wait a little (up to 30 s) for the tree, then freeze the view and reset if still idle.
+				const chat = await runtime.snapshot(ChatDoc, runtime.conversationId, context);
+				if (tries < 30 && chat !== undefined && first(chat) < chat.count) {
+					await runtime.sleepUntil(runtime.now() + 1000, { phase: "report", text, tries: tries + 1 }, context);
+					return;
 				}
 				await runtime.commit(async (tx) => {
 					const live = await tx.doc(LiveDoc, runtime.conversationId);

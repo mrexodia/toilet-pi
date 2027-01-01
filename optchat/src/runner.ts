@@ -13,15 +13,8 @@ import { fileURLToPath } from "node:url";
 import { createBackgroundLauncher } from "../../background-launcher.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
-import {
-	type AgentEvent,
-	type Cursor,
-	type EntryRecord,
-	type Submission,
-	type SubmissionId,
-	UsageDoc,
-	watchEvents,
-} from "@earendil-works/pi-durable";
+import { type Cursor, type EntryRecord, type Submission, type SubmissionId, UsageDoc } from "@earendil-works/pi-durable";
+import { type AgentEvent, watchAgentEvents } from "./events.ts";
 import WebSocket from "ws";
 import { buildEarlierPage, buildHistoryPage } from "../../history-page.js";
 import { createModelController } from "../../model-control.js";
@@ -275,7 +268,7 @@ export class Runner {
 				this.#startingTurn !== undefined ||
 				[...this.#inputs.values()].some((input) => input.state === "submitted" || input.state === "running"),
 		});
-		const events = await watchEvents(this.#agent.harness, this.#agent.root.id, context);
+		const events = await watchAgentEvents(this.#agent.harness, this.#agent.root, context);
 		events.start(async (batch) => {
 			for (const event of batch) {
 				if (event.type === "submission") this.#recordSubmissionEntry(event.record);

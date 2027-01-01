@@ -134,7 +134,8 @@ Tool calls are never sent as `tool_calls`, because Open WebUI would try to run t
 
 Pictures in a message (`image_url` parts with `data:` URLs) are saved under `inbox/<date>/` in the home, and the
 message tells the agent each file's path, so it can use the picture like any other file. If the turns' model takes
-pictures, they are also attached to the turn, so the model sees them. Picture links (`https://...`) are passed
+pictures, they are also attached to the turn, so the model sees them, and `read` on a saved picture shows it again
+in a later turn (shrunk to fit, with Photon in a worker thread). Picture links (`https://...`) are passed
 on as links. For documents, Open WebUI's own handling applies: it extracts the text and adds the relevant parts to
 the message.
 
@@ -257,7 +258,7 @@ What differs from the document, knowingly:
 - The compactions' model does not have to be the turns' model, so a compaction may not share the turns' cache entry.
 - Pictures arrive only through the `openai` endpoint. They are saved as files under `inbox/`, and the model sees
   them during the turn they were sent in, if it takes pictures. The memory keeps only their paths: `zoom` shows no
-  images. `zoom("Name")` into a subagent's log is absent; other agents are hub sessions reached through tools.
+  images, but `read` on a path shows the picture again. `zoom("Name")` into a subagent's log is absent; other agents are hub sessions reached through tools.
 
 Compaction requests are text-only: they retain the system instructions and memory context but expose no callable tools.
 The user-facing agent keeps all its tools. The 512-byte target, five attempts, shortest-answer fallback, tree and zoom

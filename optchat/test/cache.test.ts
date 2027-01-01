@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { createModels, Type } from "@earendil-works/pi-ai";
+import { createModels } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { cacheView, withMemoryCache } from "../src/optchat/cache.ts";
 import { chatBlock } from "../src/optchat/tree.ts";

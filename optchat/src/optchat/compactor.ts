@@ -3,7 +3,7 @@
  * to build, and the durable `Build` task that makes one node with a model call (optchat.md, section 4).
  */
 
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import type { AssistantMessage, Message, SystemMessage, ThinkingLevel, UserMessage, Usage as AiUsage } from "@earendil-works/pi-ai";
 import {
 	type Agent,
@@ -340,11 +340,8 @@ export const Build = defineTask<BuildInput, BuildState, null>({
 			}, context);
 		},
 		wait: async (task, runtime, context) => {
-			await runtime.sleep(task.state.checkpoint.until, context);
-			await runtime.commit(
-				() => ({ status: "running", checkpoint: { phase: "call", attempt: task.state.checkpoint.attempt } }),
-				context,
-			);
+			// Sleeps without holding an invocation, then resumes at the call.
+			await runtime.sleepUntil(task.state.checkpoint.until, { phase: "call", attempt: task.state.checkpoint.attempt }, context);
 		},
 	},
 	abort: async (task, runtime, context) => {

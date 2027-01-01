@@ -18,8 +18,8 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ImageContent } from "@earendil-works/pi-ai";
-import { type AgentEvent, type Submission, type SubmissionId, watchEvents } from "@earendil-works/pi-durable";
-import { resultHead } from "./events.ts";
+import type { Submission, SubmissionId } from "@earendil-works/pi-durable";
+import { type AgentEvent, resultHead, watchAgentEvents } from "./events.ts";
 import type { Agent } from "./host.ts";
 import { StreamedMessage } from "./stream.ts";
 
@@ -90,7 +90,7 @@ export async function savePictures(home: string, pictures: readonly Picture[], n
 /** The lines added to the message about its pictures, so the memory keeps where they are. */
 export function pictureNote(paths: readonly string[], links: readonly string[], seen: boolean): string {
 	const lines = [
-		...paths.map((path) => `[The user attached a picture, saved as ${path}${seen ? "" : "; your model can't see pictures, so use tools on the file"}]`),
+		...paths.map((path) => `[The user attached a picture, saved as ${path}${seen ? "; read the file to see it again later" : "; your model can't see pictures, so use tools on the file"}]`),
 		...links.map((url) => `[The user attached a picture from ${url}]`),
 	];
 	return lines.length === 0 ? "" : `\n\n${lines.join("\n")}`;
@@ -125,6 +125,9 @@ export class EventMapper {
 		return this.#content;
 	}
 
+	/** Whether an answer is streaming: its start was seen, its end not yet. */
+	#open = false;
+
 	get reasoning(): string {
 		return this.#reasoning;
 	}
@@ -135,17 +138,23 @@ export class EventMapper {
 				if (event.message.role !== "assistant") return [];
 				this.#messageText = false;
 				this.#messageThinking = false;
+				this.#open = true;
 				return this.#added(this.#partial.start(event.message));
 			case "message_update":
 				return this.#added(this.#partial.apply(event.changes));
 			case "message_end": {
 				const message = event.entry.model?.[0];
 				if (message?.role !== "assistant") return [];
-				// The last deltas can arrive only with the finished message: show what the stream has not shown yet.
-				const full = message.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");
-				const shown = this.#partial.text;
+				// The end of the answer, or all of a quick one, can arrive only with the finished message: show what the
+				// stream has not shown yet.
+				if (!this.#open) {
+					this.#partial.reset();
+					this.#messageText = false;
+					this.#messageThinking = false;
+				}
+				this.#open = false;
+				const pieces = this.#added(this.#partial.apply([{ type: "message", message }]));
 				this.#partial.reset();
-				const pieces: Piece[] = full.length > shown.length && full.startsWith(shown) ? [this.#text(full.slice(shown.length), false)] : [];
 				if (message.stopReason === "error") this.error = message.errorMessage ?? "the model stopped with an error";
 				return pieces;
 			}
@@ -366,7 +375,7 @@ export async function startOpenAI(options: OpenAIServerOptions): Promise<OpenAIS
 
 	const runTurn = async (text: string, images: ImageContent[] | undefined, sink: Sink, res: ServerResponse): Promise<void> => {
 		const mapper = new EventMapper();
-		const stream = await watchEvents(agent.harness, agent.root.id, context);
+		const stream = await watchAgentEvents(agent.harness, agent.root, context);
 		let mine: SubmissionId | undefined;
 		let active = false;
 		let done = false;
@@ -378,10 +387,9 @@ export async function startOpenAI(options: OpenAIServerOptions): Promise<OpenAIS
 		const handle = (event: AgentEvent): void => {
 			if (done) return;
 			if (event.type === "run_start" && event.inputs.includes(mine!)) active = true;
-			else if (event.type === "snapshot" && event.run?.inputs.includes(mine!)) active = true;
 			if (!active) return;
 			for (const piece of mapper.map(event)) sink.piece(piece);
-			if ((event.type === "run_end" && event.inputs.includes(mine!)) || (event.type === "snapshot" && event.run === undefined)) finished();
+			if (event.type === "run_end" && event.inputs.includes(mine!)) finished();
 		};
 		stream.start(async (events) => {
 			if (mine === undefined) buffered.push(...events);

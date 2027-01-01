@@ -4,12 +4,21 @@
  * the streamed text exact, and `apply()` returns what was newly added, for printing.
  */
 
-import type { MessageChange } from "@earendil-works/pi-durable";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 
-type Block = { kind: "text" | "thinking" | "other"; text: string };
+type Block = AssistantMessage["content"][number];
+
+/** One change to the in-flight assistant message: the whole message, or an append to one of its blocks. */
+export type MessageChange =
+	| { type: "text_start" | "thinking_start" | "toolcall_start"; contentIndex: number; block: Block }
+	| { type: "text_delta" | "thinking_delta"; contentIndex: number; delta: string }
+	| { type: "block"; contentIndex: number; block: Block }
+	| { type: "message"; message: AssistantMessage };
+
+type Tracked = { kind: "text" | "thinking" | "other"; text: string };
 
 export class StreamedMessage {
-	#blocks = new Map<number, Block>();
+	#blocks = new Map<number, Tracked>();
 	#shownText = "";
 	#shownThinking = "";
 

@@ -43,7 +43,7 @@ function fixture(t: TestContext, response: Record<string, unknown> | Error, atte
 		input: { sessionGuid: "spark-session", inputId: "old-input", name: "spark-control", task: "unused" },
 		state: { status: "running", checkpoint: { phase: "wait", attempt } },
 	};
-	let state: NextState = restored ?? task.state;
+	let state = (restored ?? task.state) as NextState;
 	const errors: unknown[] = [];
 	const sleeps: number[] = [];
 	const submissions: { type: string; content: string; whenBusy: string; requestId: string }[] = [];
@@ -55,7 +55,10 @@ function fixture(t: TestContext, response: Record<string, unknown> | Error, atte
 		},
 		report: (error: unknown) => { errors.push(error); },
 		now: () => 1000,
-		sleep: async (until: number) => { sleeps.push(until); },
+		sleepUntil: async (until: number, checkpoint: unknown) => {
+			sleeps.push(until);
+			state = structuredClone({ status: "sleeping", until, checkpoint }) as unknown as NextState;
+		},
 		// A busy main conversation receives the report as steering, with no memory-view preparation.
 		snapshot: async () => ({ run: 99 }),
 		conversation: async () => ({ submit: async (submission: typeof submissions[number]) => { submissions.push(submission); } }),
@@ -110,7 +113,7 @@ for (const error of [new Error("Request timed out"), new Error("Disconnected"),
 	test(`other failures still retry without resending: ${error.message}`, async t => {
 		const f = fixture(t, error, 10523);
 		await f.step();
-		assert.deepEqual(f.state, { status: "running", checkpoint: { phase: "wait", attempt: 10524 } });
+		assert.deepEqual(f.state, { status: "sleeping", until: 61000, checkpoint: { phase: "wait", attempt: 10524 } });
 		assert.deepEqual(f.sleeps, [61000]);
 		assert.equal(f.errors.length, 1);
 		assert.match(String(f.errors[0]), /attempt 10523/);
@@ -169,7 +172,7 @@ test("Reporter.phases.report re-checks LiveDoc inside commit and does not clobbe
 			},
 		}),
 		now: () => 1000,
-		sleep: async () => {},
+		sleepUntil: async () => {},
 		report: () => {},
 	} as unknown as Runtime;
 	await definition.phases.report(task as never, runtime, BACKGROUND_CONTEXT);
@@ -219,7 +222,7 @@ test("agent tools reject empty references, ambiguous host prefixes, and targetin
 	t.mock.method(ToiletPiClient.prototype, "close", () => {});
 	const ext = agentsExtension({ home });
 	const tool = (name: string) => ext.tools!.find((item) => item.name === name)!;
-	const textOf = (res: { content?: readonly { type: string; text?: string }[] }) => res.content?.[0]?.text ?? "";
+	const textOf = (res: unknown) => ((res as { output?: readonly { type: string; text?: string }[] }).output?.[0]?.text ?? "");
 	assert.match(textOf(await tool("agent_new").execute({ host: "", cwd: "/tmp" }, {} as never, BACKGROUND_CONTEXT)), /host is required/);
 	assert.match(textOf(await tool("agent_new").execute({ host: "host-", cwd: "/tmp" }, {} as never, BACKGROUND_CONTEXT)), /matches 2 hosts/);
 	assert.match(textOf(await tool("agent_send").execute({ session: "  ", text: "hi" }, {} as never, BACKGROUND_CONTEXT)), /session reference is required/);

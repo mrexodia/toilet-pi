@@ -13,7 +13,7 @@ import { existsSync, type FSWatcher, watch } from "node:fs";
 import { lstat, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { formatSkillsForPrompt, loadSkillsFromDir } from "@earendil-works/pi-coding-agent";
 import {
 	defineDoc,
@@ -193,7 +193,7 @@ export async function loadExtensions(
 			let value = module.default;
 			if (typeof value === "function") value = await (value as (k: ExtensionKit) => unknown)({ ...kit, home, env: process.env });
 			if (!isExtension(value)) throw new Error("the default export is not an extension (an object with a name) or a function returning one");
-			extensions.push({ file, extension: value });
+			extensions.push({ file, extension: withOutputCompat(value) });
 		} catch (error) {
 			const message = `extension ${relative(home, file)}: ${error instanceof Error ? error.message : String(error)}`;
 			errors.push(message);
@@ -201,6 +201,26 @@ export async function loadExtensions(
 		}
 	}
 	return { extensions, errors };
+}
+
+/**
+ * Extensions written for the older durable API return `{ content }` from a tool; the current one reads `{ output }`.
+ * Their tools are wrapped so both shapes work.
+ */
+function withOutputCompat(extension: Extension): Extension {
+	if (extension.tools === undefined || extension.tools.length === 0) return extension;
+	const tools = extension.tools.map((tool) => ({
+		...tool,
+		execute: async (...args: Parameters<typeof tool.execute>) => {
+			const result = (await tool.execute(...args)) as unknown as Record<string, unknown> | null;
+			if (result !== null && typeof result === "object" && result.kind === undefined && result.output === undefined && Array.isArray(result.content)) {
+				const { content, ...rest } = result;
+				return { ...rest, output: content } as unknown as Awaited<ReturnType<typeof tool.execute>>;
+			}
+			return result as unknown as Awaited<ReturnType<typeof tool.execute>>;
+		},
+	}));
+	return { ...extension, tools } as Extension;
 }
 
 export type Reload = {
@@ -411,7 +431,7 @@ tool or a skill you lack: say so, and go ahead if the user agreed.
     tools: [defineTool({
       name: "<tool>", description: "<what it does, for you>",
       parameters: Type.Object({ query: Type.String() }),
-      execute: async (args) => ({ content: [{ type: "text", text: "<result>" }] }),
+      execute: async (args) => ({ output: [{ type: "text", text: "<result>" }] }),
     })],
   });
 
@@ -440,7 +460,7 @@ After reload(), new tools are available from your next step. A file with an erro
 						...(result.removed.length === 0 ? [] : [`removed: ${result.removed.join(", ")}`]),
 						...(result.errors.length === 0 ? [] : ["errors:", ...result.errors.map((e) => `  ${e}`)]),
 					];
-					return { content: [{ type: "text", text: lines.join("\n") }] };
+					return { output: [{ type: "text" as const, text: lines.join("\n") }] };
 				},
 			}),
 		],

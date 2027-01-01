@@ -32,7 +32,6 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type AgentEvent, watchEvents } from "@earendil-works/pi-durable";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
@@ -50,7 +49,7 @@ import { StreamedMessage } from "./src/stream.ts";
 import { Runner } from "./src/runner.ts";
 import { isLoopback, startOpenAI } from "./src/openai.ts";
 import type { ChatState } from "./src/optchat/index.ts";
-import { resultHead } from "./src/events.ts";
+import { type AgentEvent, resultHead, watchAgentEvents } from "./src/events.ts";
 
 const context = BACKGROUND_CONTEXT;
 const DIM = "\x1b[2m";
@@ -181,7 +180,7 @@ function viewBytes(chat: ChatState): number {
 
 /** Print the conversation's events as they happen; returns a stop function. */
 async function follow(agent: Agent, out: Printer, onRunEnd: () => void): Promise<() => Promise<unknown>> {
-	const stream = await watchEvents(agent.harness, agent.root.id, context);
+	const stream = await watchAgentEvents(agent.harness, agent.root, context);
 	const partial = new StreamedMessage();
 	stream.start(async (events: readonly AgentEvent[]) => {
 		for (const event of events) {
@@ -199,12 +198,18 @@ async function follow(agent: Agent, out: Printer, onRunEnd: () => void): Promise
 					if (added.text !== "") out.delta("text", added.text);
 					break;
 				}
-				case "message_end":
-					if (event.entry.model?.[0]?.role === "assistant") {
+				case "message_end": {
+					const message = event.entry.model?.[0];
+					if (message?.role === "assistant") {
+						// What the stream missed: its end, or all of a quick answer.
+						const added = partial.apply([{ type: "message", message }]);
+						if (added.thinking !== "") out.delta("mind", added.thinking);
+						if (added.text !== "") out.delta("text", added.text);
 						partial.reset();
 						out.close();
 					}
 					break;
+				}
 				case "tool_execution_start":
 					out.line(`» ${event.toolName} ${JSON.stringify(event.args).slice(0, 300)}`);
 					break;

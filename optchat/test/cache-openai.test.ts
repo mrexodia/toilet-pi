@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createModels, Type } from "@earendil-works/pi-ai";
+import { createModels } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { cacheView, cacheViewOpenAI, compactionPrefixKeys, withMemoryCache } from "../src/optchat/cache.ts";
 import { chatBlock } from "../src/optchat/tree.ts";
@@ -147,7 +148,9 @@ test("real pi-ai OpenAI conversion gates explicit caching on model support and r
 						assert.equal(userMsgs[1].content.length, 1);
 					}
 					assert.equal(blocks.filter((b: any) => b.prompt_cache_breakpoint).length, explicit ? 1 : 0);
-					assert.equal(wire.tools.length, 1, "turn tool definitions must not be removed by the cache adapter");
+					// pi-ai 1.12 sends tools as an `additional_tools` input item; older versions as `tools`.
+					const tools = wire.tools ?? wire.input.filter((m: any) => m.type === "additional_tools").flatMap((m: any) => m.tools);
+					assert.equal(tools.length, 1, "turn tool definitions must not be removed by the cache adapter");
 					if (explicit && task.startsWith("Compaction:")) assert.equal(wire.prompt_cache_options.mode, "explicit");
 					if (explicit && retention === "long") assert.equal(wire.prompt_cache_options.ttl, "30m");
 					if (!apiKey.startsWith("sk-")) assert.equal(wire.prompt_cache_options, undefined, "OAuth must not regain fields pi-ai deliberately omitted");

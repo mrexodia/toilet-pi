@@ -49,6 +49,18 @@ export type Pending = { key: string; from: number; task: number };
 
 type Revision = { seq: number; kind: string; content: string };
 
+/**
+ * Document kinds, keys and task kinds are stored as plain text since pi-durable 1.4, and were JSON strings before.
+ * A home the new version has not opened yet still has the old form, so both are matched.
+ */
+function both(text: string): [string, string] {
+	return [text, JSON.stringify(text)];
+}
+
+function plain(stored: string): string {
+	return stored.startsWith('"') ? (JSON.parse(stored) as string) : stored;
+}
+
 function diff(before: readonly Part[], after: readonly Part[]): Splice | undefined {
 	const same = (a: Part, b: Part) => a[0] === b[0] && a[1] === b[1];
 	let head = 0;
@@ -149,13 +161,13 @@ export class DurableReader {
 		const row = (
 			key === undefined
 				? this.#q(
-						`SELECT id FROM documents WHERE kind = ? AND scope_kind = 'conversation' AND owner_id = ? AND family = 0
+						`SELECT id FROM documents WHERE kind IN (?, ?) AND scope_kind = 'conversation' AND owner_id = ? AND family = 0
 						 AND retired_at IS NULL ORDER BY created_at DESC LIMIT 1`,
-					).get(JSON.stringify(kind), owner)
+					).get(...both(kind), owner)
 				: this.#q(
-						`SELECT id FROM documents WHERE kind = ? AND scope_kind = 'conversation' AND owner_id = ? AND family = 1
-						 AND key_value = ? AND retired_at IS NULL ORDER BY created_at DESC LIMIT 1`,
-					).get(JSON.stringify(kind), owner, JSON.stringify(key))
+						`SELECT id FROM documents WHERE kind IN (?, ?) AND scope_kind = 'conversation' AND owner_id = ? AND family = 1
+						 AND key_value IN (?, ?) AND retired_at IS NULL ORDER BY created_at DESC LIMIT 1`,
+					).get(...both(kind), owner, ...both(key))
 		) as { id: number } | undefined;
 		return row === undefined ? undefined : (this.#materialize(row.id) as T | undefined);
 	}
@@ -165,7 +177,7 @@ export class DurableReader {
 		if (this.#chatDoc !== undefined) return this.#chatDoc;
 		const row = this.#q(
 			`SELECT d.id AS id, d.owner_id AS owner FROM documents d JOIN conversations c ON c.id = d.owner_id
-			 WHERE d.kind = '"optchat.chat"' AND d.scope_kind = 'conversation' AND d.retired_at IS NULL
+			 WHERE d.kind IN ('optchat.chat', '"optchat.chat"') AND d.scope_kind = 'conversation' AND d.retired_at IS NULL
 			 ORDER BY (c.owner_conversation_id IS NOT NULL), (c.owner_task_id IS NOT NULL), d.id LIMIT 1`,
 		).get() as { id: number; owner: number } | undefined;
 		if (row !== undefined) {
@@ -200,9 +212,9 @@ export class DurableReader {
 	#family<T>(kind: string, key: string): (T & { createdAt: number }) | undefined {
 		if (this.chatDoc() === undefined) return undefined;
 		const row = this.#q(
-			`SELECT id, created_at AS created FROM documents WHERE kind = ? AND scope_kind = 'conversation' AND owner_id = ? AND family = 1
-			 AND key_value = ? AND retired_at IS NULL ORDER BY created_at DESC LIMIT 1`,
-		).get(JSON.stringify(kind), this.conversationId!, JSON.stringify(key)) as { id: number; created: number } | undefined;
+			`SELECT id, created_at AS created FROM documents WHERE kind IN (?, ?) AND scope_kind = 'conversation' AND owner_id = ? AND family = 1
+			 AND key_value IN (?, ?) AND retired_at IS NULL ORDER BY created_at DESC LIMIT 1`,
+		).get(...both(kind), this.conversationId!, ...both(key)) as { id: number; created: number } | undefined;
 		if (row === undefined) return undefined;
 		const value = this.#materialize(row.id) as T | undefined;
 		return value === undefined ? undefined : { ...value, createdAt: row.created };
@@ -267,12 +279,12 @@ export class DurableReader {
 		const rows = this.#q(
 			`SELECT d.created_at AS seq, d.key_value AS key, json_extract(r.content, '$.size') AS size
 			 FROM documents d JOIN document_revisions r ON r.document_id = d.id AND r.seq = d.created_at
-			 WHERE d.kind = '"optchat.node"' AND d.scope_kind = 'conversation' AND d.owner_id = ? AND d.created_at > ? AND d.created_at <= ?
+			 WHERE d.kind IN ('optchat.node', '"optchat.node"') AND d.scope_kind = 'conversation' AND d.owner_id = ? AND d.created_at > ? AND d.created_at <= ?
 			 ORDER BY d.created_at, d.id`,
 		).all(this.conversationId!, after, upto) as { seq: number; key: string; size: number | null }[];
 		for (const row of rows) {
 			const list = out.get(row.seq) ?? [];
-			list.push({ key: JSON.parse(row.key) as string, size: row.size ?? 0 });
+			list.push({ key: plain(row.key), size: row.size ?? 0 });
 			out.set(row.seq, list);
 		}
 		return out;
@@ -285,9 +297,9 @@ export class DurableReader {
 		const rows = this.#q(
 			`SELECT d.key_value AS key, json_extract(r.content, '$.kind') AS kind
 			 FROM documents d JOIN document_revisions r ON r.document_id = d.id AND r.seq = d.created_at
-			 WHERE d.kind = '"optchat.message"' AND d.scope_kind = 'conversation' AND d.owner_id = ? AND d.created_at > ? AND d.created_at <= ?`,
+			 WHERE d.kind IN ('optchat.message', '"optchat.message"') AND d.scope_kind = 'conversation' AND d.owner_id = ? AND d.created_at > ? AND d.created_at <= ?`,
 		).all(this.conversationId!, after, upto) as { key: string; kind: Kind }[];
-		for (const row of rows) out.set(Number(JSON.parse(row.key)), row.kind);
+		for (const row of rows) out.set(Number(plain(row.key)), row.kind);
 		return out;
 	}
 
@@ -300,7 +312,7 @@ export class DurableReader {
 		if (row === undefined) return undefined;
 		return {
 			id,
-			kind: JSON.parse(row.kind) as string,
+			kind: plain(row.kind),
 			status: row.status,
 			...(row.s === null ? {} : { startedAt: row.s }),
 			...(row.e === null ? {} : { endedAt: row.e }),

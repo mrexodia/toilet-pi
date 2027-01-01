@@ -69,6 +69,7 @@ export const ChatDoc = defineDoc<ChatState>({
 	scope: "conversation",
 	history: "latest",
 	fork: "initial",
+	checkpointWhen: () => false,
 	initial: initialChat,
 });
 
@@ -92,6 +93,7 @@ export const MessageDoc = defineDocFamily<MessageState, MessageState>({
 	scope: "conversation",
 	history: "latest",
 	fork: "initial",
+	checkpointWhen: () => false,
 	family: true,
 	initial: (seed) => ({ ...seed }),
 });
@@ -104,6 +106,7 @@ export const NodeDoc = defineDocFamily<NodeState, NodeState>({
 	scope: "conversation",
 	history: "latest",
 	fork: "initial",
+	checkpointWhen: () => false,
 	family: true,
 	initial: (seed) => ({ ...seed }),
 });

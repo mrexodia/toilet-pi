@@ -4,7 +4,7 @@
  * waits for the tree before a turn starts.
  */
 
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { BACKGROUND_CONTEXT, withCancel } from "@earendil-works/chord/context";
 import {
@@ -14,8 +14,8 @@ import {
 	LiveDoc,
 	type Registry,
 	type Submission,
-	watchEvents,
 } from "@earendil-works/pi-durable";
+import { watchAgentEvents } from "../events.ts";
 import { blocked, index, pump, settled } from "./compactor.ts";
 import { ChatDoc, type ChatState, initialChat, MessageDoc, type ModelChoice, NodeDoc } from "./docs.ts";
 import { optchatExtension, renderParts, stateLine } from "./extension.ts";
@@ -89,7 +89,7 @@ export class Optchat {
 	async start(): Promise<void> {
 		const { context, cancel } = withCancel(this.#context);
 		this.#cancel = cancel;
-		const events = await watchEvents(this.harness, this.root.id, context);
+		const events = await watchAgentEvents(this.harness, this.root, context);
 		events.start(async (batch) => {
 			if (batch.some((event) => event.type === "entry_appended" || event.type === "message_end")) this.kick();
 		});

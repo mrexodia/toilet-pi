@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxThinking, fauxToolCall, type FauxResponseFactory, type Message } from "@earendil-works/pi-ai";
-import { type AgentEvent, createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
+import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
+import type { AgentEvent } from "../src/events.ts";
 import type { Agent } from "../src/host.ts";
 import { EventMapper, isLoopback, isTaskPrompt, lastUserInput, lastUserText, type Piece, pictureNote, savePictures, startOpenAI } from "../src/openai.ts";
 import { Optchat, tree } from "../src/optchat/index.ts";
@@ -39,7 +40,7 @@ test("pictures are saved in the inbox and named in the message", async (t) => {
 	assert.equal(paths.length, 1);
 	assert.match(paths[0]!, /^inbox\/2027-01-02\/030405-[0-9a-f]{4}-1\.png$/);
 	assert.equal(await readFile(join(home, paths[0]!), "utf8"), "png bytes");
-	assert.equal(pictureNote(paths, [], true), `\n\n[The user attached a picture, saved as ${paths[0]}]`);
+	assert.equal(pictureNote(paths, [], true), `\n\n[The user attached a picture, saved as ${paths[0]}; read the file to see it again later]`);
 	assert.match(pictureNote(paths, ["https://x/y.png"], false), /can't see pictures[\s\S]*from https:\/\/x\/y\.png/);
 	assert.equal(pictureNote([], [], true), "");
 });
@@ -59,12 +60,12 @@ test("a run maps to reasoning, status and content, with messages joined", () => 
 	const mapper = new EventMapper();
 	const events: AgentEvent[] = [
 		{ type: "message_start", message: assistant([{ type: "thinking", thinking: "plan" }]) },
-		{ type: "message_update", usage: {} as never, changes: [{ type: "text_start", contentIndex: 1, block: { type: "text", text: "" } }, { type: "text_delta", contentIndex: 1, delta: "Checking." }] },
+		{ type: "message_update", changes: [{ type: "text_start", contentIndex: 1, block: { type: "text", text: "" } }, { type: "text_delta", contentIndex: 1, delta: "Checking." }] },
 		{ type: "message_end", entry: entry(assistant([], { stopReason: "toolUse" })) },
 		{ type: "tool_execution_start", toolCallId: "1", toolName: "bash", args: { command: "wrangler deploy" } },
 		{ type: "tool_execution_end", toolCallId: "1", toolName: "bash", entry: entry({ role: "toolResult", content: [{ type: "text", text: "Deployed\nmore" }] }) },
 		{ type: "message_start", message: assistant([{ type: "thinking", thinking: "ok" }]) },
-		{ type: "message_update", usage: {} as never, changes: [{ type: "text_start", contentIndex: 1, block: { type: "text", text: "Done" } }] },
+		{ type: "message_update", changes: [{ type: "text_start", contentIndex: 1, block: { type: "text", text: "Done" } }] },
 		{ type: "message_end", entry: entry(assistant([{ type: "thinking", thinking: "ok" }, { type: "text", text: "Done, deployed." }])) },
 	];
 	const pieces: Piece[] = events.flatMap((event) => mapper.map(event));

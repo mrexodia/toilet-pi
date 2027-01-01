@@ -109,7 +109,7 @@ test("extensions load from files and directories, with the kit, and a broken one
 	assert.equal(reports.length, 1);
 	const where = extensions.find((e) => e.extension.name === "kit")!.extension.tools![0]!;
 	const result = await where.execute({}, {} as never, BACKGROUND_CONTEXT);
-	assert.deepEqual(result.content, [{ type: "text", text: home }]);
+	assert.deepEqual((result as { output?: unknown }).output, [{ type: "text", text: home }]);
 });
 
 test("an extension can import a package installed under extensions/", async () => {
@@ -131,7 +131,7 @@ test("an extension can import a package installed under extensions/", async () =
 	assert.equal(errors.filter((e) => e.includes("loud")).length, 0, errors.join("; "));
 	const loud = extensions.find((e) => e.extension.name === "loud")!.extension.tools![0]!;
 	const result = await loud.execute({ text: "hi" }, {} as never, BACKGROUND_CONTEXT);
-	assert.deepEqual(result.content, [{ type: "text", text: "HI" }]);
+	assert.deepEqual((result as { output?: unknown }).output, [{ type: "text", text: "HI" }]);
 	await rm(join(home, "extensions", "loud.ts"));
 });
 
@@ -158,7 +158,7 @@ test("a reload replaces changed extensions, removes deleted ones, and the reload
 	// the tool's report
 	const reload = registry.snapshot().tools().find((t) => t.tool.name === "reload")!.tool;
 	const report = await reload.execute({}, {} as never, BACKGROUND_CONTEXT);
-	const text = (report.content![0] as { text: string }).text;
+	const text = ((report as { output: { text: string }[] }).output[0]!).text;
 	assert.match(text, /extensions: kit \[roll\]/);
 	assert.match(text, /broken\.ts/);
 	additions.stop();

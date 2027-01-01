@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
@@ -25,7 +25,8 @@ import {
 } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { CodingTools, createBashTool } from "@earendil-works/pi-durable/tools";
+import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
+import { createBashTool, createCodingTools } from "@earendil-works/pi-durable/tools";
 import { type AgentConfig, parseChildRuntime, parseThinkingLevel, readConfig, updateConfig } from "./config.ts";
 import { Home, type Reload, selfExtension } from "./home.ts";
 import { withMemoryCache } from "./optchat/cache.ts";
@@ -338,7 +339,8 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
 	await additions.loadEnv();
 	const modelRuntime = await ModelRuntime.create();
 	const settings = SettingsManager.create(home);
-	registry.install(CodingTools);
+	// `read` shows pictures to a model that can see them, shrunk to fit, in a worker thread that exits when idle.
+	registry.install(createCodingTools({ images: await createNodePhotonImages() }));
 	registry.install(OutputLimits);
 	Optchat.install(registry, { home });
 	if (config.hubTools ?? options.hubTools ?? true) registry.install(agentsExtension({ home, childRuntime: config.childRuntime }));
