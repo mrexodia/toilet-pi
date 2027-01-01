@@ -22,3 +22,12 @@ export function renderMarkdown(text) {
 		ALLOW_ARIA_ATTR: false,
 	});
 }
+
+/** The Markdown inside every quote, without the ">" marks, in the order the quotes are rendered. */
+export function quoteSources(text) {
+	const sources = [];
+	marked.walkTokens(marked.lexer(text, { gfm: true }), (token) => {
+		if (token.type === 'blockquote') sources.push(token.text.trim());
+	});
+	return sources;
+}

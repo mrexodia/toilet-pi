@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { readFileSync } from 'node:fs';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
-import { renderMarkdown } from '../client/markdown.js';
+import { quoteSources, renderMarkdown } from '../client/markdown.js';
 import { groupCollapsedHistory } from '../../public/history-grouping.js';
 import { createModelPicker } from '../../public/model-picker.js';
 
@@ -15,9 +15,9 @@ beforeAll(() => {
 	const source = readFileSync('public/app.js', 'utf8')
 		.replace(/^import .*;\n/gm, '');
 	({ renderMessage, renderAssistantStream, renderToolMessage, renderHistoryFragments, setCollapseLiveTurnDetails } = new Function(
-		'renderMarkdown', 'groupCollapsedHistory', 'createModelPicker',
+		'renderMarkdown', 'quoteSources', 'groupCollapsedHistory', 'createModelPicker',
 		`${source}\nreturn { renderMessage, renderAssistantStream, renderToolMessage, renderHistoryFragments, setCollapseLiveTurnDetails };`,
-	)(renderMarkdownSpy, groupCollapsedHistory, createModelPicker));
+	)(renderMarkdownSpy, quoteSources, groupCollapsedHistory, createModelPicker));
 });
 
 const markdown = '**Bold**\n\n| Name | Value |\n| --- | --- |\n| Test | 42 |\n\n## Heading\n\n- Item\n\n`code`\n\n```js\nconst x = "<tag>";\n```';
@@ -41,6 +41,29 @@ describe('assistant Markdown', () => {
 		}
 		expect(renderAssistantStream(markdown).querySelector('.message-text').innerHTML)
 			.toBe(renderMessage({ role: 'assistant', text: markdown }).querySelector('.message-text').innerHTML);
+	});
+	describe('copying a block', () => {
+		const copies = async (text, render = renderMessage) => {
+			const writeText = vi.fn(async () => {});
+			vi.stubGlobal('navigator', { clipboard: { writeText } });
+			const row = render === renderMessage ? renderMessage({ role: 'assistant', text }) : render(text);
+			for (const button of row.querySelectorAll('.copy-block > button')) button.click();
+			await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(row.querySelectorAll('.copy-block').length));
+			return writeText.mock.calls.map(([value]) => value);
+		};
+		it('leaves out the quote marks but keeps the formatting', async () => {
+			const text = 'Send this:\n\n> Hello **you**,\n>\n> - a\n>   - b\n>\n> > nested\n\n- item\n  > in a list\n\n```js\nconst x = 1;\n\n  y();\n```\n\n> ```\n> quoted code\n> ```';
+			const expected = ['Hello **you**,\n\n- a\n  - b\n\n> nested', 'in a list', 'const x = 1;\n\n  y();', '```\nquoted code\n```'];
+			expect(await copies(text)).toEqual(expected);
+			expect(await copies(text, renderAssistantStream)).toEqual(expected);
+		});
+		it('copies the plain text when HTML adds quotes of its own', async () => {
+			expect(await copies('<blockquote>html</blockquote>\n\n> some **bold**')).toEqual(['html', 'some bold']);
+		});
+		it('has no button for an empty quote or what users type', () => {
+			expect(renderMessage({ role: 'assistant', text: '>' }).querySelector('.copy-block')).toBeNull();
+			expect(renderMessage({ role: 'user', text: '> hi' }).querySelector('.copy-block')).toBeNull();
+		});
 	});
 	it('removes executable HTML, styling, and unsafe URLs but retains safe links', () => {
 		const row = renderAssistantStream('<script>alert(1)</script><img src=x onerror=alert(1)><svg onload=alert(1)></svg><iframe src=x></iframe><p style="position:fixed" onclick="alert(1)">Hi</p>\n\n[bad](javascript:alert%281%29) [good](https://example.com)');

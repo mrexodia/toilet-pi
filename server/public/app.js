@@ -1,5 +1,5 @@
 import { groupCollapsedHistory } from "./history-grouping.js";
-import { renderMarkdown } from "./markdown.js";
+import { quoteSources, renderMarkdown } from "./markdown.js";
 import { createModelPicker } from "./model-picker.js";
 
 const MOBILE_MEDIA = window.matchMedia("(max-width: 900px)");
@@ -2256,6 +2256,7 @@ function buildMessageElement(className, text, timestamp, status = "", thinkingTe
 				if (markdownCacheKey) markdownByMessage.set(markdownCacheKey, cached);
 			}
 			textEl.innerHTML = cached.html;
+			addBlockCopyButtons(textEl, displayText);
 		} else {
 			textEl.textContent = displayText;
 		}
@@ -2290,12 +2291,30 @@ function buildMessageFooter(timestamp, status, copyBtn) {
 	return footer;
 }
 
-function buildCopyButton(markdown) {
+/** Quotes and code blocks can be copied on their own. One inside another is part of the outer one. */
+function addBlockCopyButtons(textEl, markdown) {
+	const quotes = [...textEl.querySelectorAll("blockquote")];
+	const sources = quotes.length > 0 ? quoteSources(markdown) : [];
+	for (const block of textEl.querySelectorAll("blockquote, pre")) {
+		if (block.parentElement.closest("blockquote, pre")) continue;
+		// HTML in the message can add quotes that have no Markdown.
+		const isQuote = block.matches("blockquote");
+		const text = isQuote ? block.textContent.trim() : block.textContent.trimEnd();
+		const source = isQuote && sources.length === quotes.length ? sources[quotes.indexOf(block)] : text;
+		if (!source) continue;
+		const wrapper = document.createElement("div");
+		wrapper.className = "copy-block";
+		block.replaceWith(wrapper);
+		wrapper.append(block, buildCopyButton(source, isQuote ? "Copy quote" : "Copy code"));
+	}
+}
+
+function buildCopyButton(markdown, label = "Copy markdown") {
 	const button = document.createElement("button");
 	button.type = "button";
 	button.className = "message-copy";
-	button.title = "Copy markdown";
-	button.setAttribute("aria-label", "Copy markdown");
+	button.title = label;
+	button.setAttribute("aria-label", label);
 	button.innerHTML = COPY_ICON;
 	button.addEventListener("click", async () => {
 		await copyText(markdown);

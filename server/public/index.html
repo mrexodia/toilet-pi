@@ -405,7 +405,7 @@
 
 		.markdown > :first-child { margin-top: 0; }
 		.markdown > :last-child { margin-bottom: 0; }
-		.markdown p, .markdown ul, .markdown ol, .markdown pre, .markdown blockquote, .markdown table { margin: 0.9em 0; }
+		.markdown p, .markdown ul, .markdown ol, .markdown pre, .markdown blockquote, .markdown table, .markdown .copy-block { margin: 0.9em 0; }
 		.markdown :is(h1, h2, h3, h4, h5, h6) { margin: 1.7em 0 0.6em; line-height: 1.35; font-weight: 600; color: var(--text-strong); }
 		.markdown h1 { font-size: 1.35em; }
 		.markdown h2 { font-size: 1.2em; }
@@ -419,6 +419,15 @@
 		.markdown a { color: var(--blue); text-decoration-color: rgba(95, 168, 230, 0.4); text-underline-offset: 3px; }
 		.markdown a:hover { text-decoration-color: currentColor; }
 		.markdown blockquote { margin-left: 0; padding-left: 14px; border-left: 2px solid var(--control); color: var(--text-soft); }
+
+		.copy-block { position: relative; }
+		.markdown .copy-block > :is(blockquote, pre) { margin: 0; }
+		.copy-block > blockquote { min-height: 24px; padding-right: 32px; }
+		.copy-block > pre { padding-right: 44px; }
+		.copy-block > .message-copy { position: absolute; top: 0; right: 0; color: var(--muted); }
+		.copy-block > pre + .message-copy { top: 10px; right: 10px; background: var(--surface); box-shadow: 10px 0 var(--surface); }
+		.copy-block > .message-copy:hover { color: var(--text); background: var(--hover); }
+		.copy-block > .message-copy.copied { color: var(--green); }
 
 		.markdown code { padding: 0.15em 0.4em; border-radius: 6px; background: var(--raised); font: 0.875em var(--mono); }
 
