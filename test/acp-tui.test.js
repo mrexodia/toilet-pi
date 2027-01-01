@@ -82,6 +82,43 @@ test("deleting the slash takes the command list off the screen", async (t) => {
   assert.ok(!plain(terminal.output).includes("Choose the model"));
 });
 
+test("questions are answered one at a time and can be changed before they are sent", async (t) => {
+  const { session, terminal, sees, clear } = await fixture(t);
+  const keys = (...all) => { for (const key of all) terminal.input(key); };
+  session.submit({ text: "ask two", source: "remote" });
+  await sees("question 1 of 2");
+  // Blue and your own words; Enter on the words that are there already is enough.
+  keys("2", "4", ..."teal", "\r", "\r");
+  await sees("question 2 of 2");
+  keys("1");
+  await sees("your answers");
+  // Back to the last question, now with your own words.
+  clear();
+  keys("\x1b[D");
+  await sees("question 2 of 2");
+  keys("3", ..."axolotl", "\r");
+  await sees("axolotl");
+  keys("\r");
+  await sees('{"q1":["2"],"q1_other":"teal","q2_other":"axolotl"}');
+  await sees("Which pet? → axolotl");
+
+  session.submit({ text: "ask one", source: "remote" });
+  await sees("How should I do it?");
+  keys("\x1b");
+  await sees("Stopped.");
+  assert.equal(session.forms.size, 0);
+});
+
+test("an answer from the web closes the question in the terminal", async (t) => {
+  const { session, sees } = await fixture(t);
+  session.submit({ text: "ask one" });
+  await sees("Decline to answer");
+  const [entry] = session.forms.values();
+  session.answerForm(entry.key, new Map([["strategy", { picked: [entry.fields[0].options[1]], text: "" }]]), "remote");
+  await sees("How should I do it? → fast · answered on the web");
+  await sees('"strategy":"fast"');
+});
+
 test("a permission prompt ignores the sentence it interrupts", async (t) => {
   const { session, terminal, type, sees, clear } = await fixture(t);
   type("half a sen");

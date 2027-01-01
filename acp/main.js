@@ -5,6 +5,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { readToiletPiConfig } from "../toilet-pi-config.js";
 import { AGENTS } from "./agents.js";
+import { ASKS } from "./form.js";
 import { HubRunner } from "./hub.js";
 import { takeLaunchId } from "./launch.js";
 import { AcpSession } from "./session.js";
@@ -126,7 +127,7 @@ function untilStopped(session, hub) {
 async function runHeadless(options, log) {
   const launchId = takeLaunchId();
   if (!process.env.TOILET_PI_SERVER_URL && await readToiletPiConfig() === null) throw new Error("No Toilet-Pi server is set up. Run `/toilet-pi setup` in Pi, or set TOILET_PI_SERVER_URL.");
-  const session = await openSession(options);
+  const session = await openSession({ ...options, agent: { ...options.agent, clientCapabilities: ASKS } });
   const hub = new HubRunner({ session, log, launchId });
   hub.onStatus = (status) => log(status === "online" ? `${options.agent.name} is on the web: ${session.cwd}` : `Toilet-Pi server: ${status}`);
   const stopped = untilStopped(session, hub);

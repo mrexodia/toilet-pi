@@ -87,6 +87,35 @@ test("permissions: the first answer wins", async (t) => {
   assert.equal(session.items.at(-1).text, "Ran it.");
 });
 
+test("questions: the first answers win, and stopping withdraws them", async (t) => {
+  const session = await open(t);
+  const last = () => session.items.findLast((item) => item.type === "assistant").text;
+  const first = session.submit({ text: "ask two" });
+  const [entry] = await once(session, "form");
+  const [colours, pet] = entry.fields;
+  assert.equal(session.answerForm(entry.key, new Map([[colours.id, { picked: [colours.options[1]], text: "green" }], [pet.id, null]]), "remote"), true);
+  assert.equal(session.answerForm(entry.key, null), false);
+  await first.done;
+  assert.equal(last(), 'Got {"action":"accept","content":{"q1":["2"],"q1_other":"green"}}');
+
+  const second = session.submit({ text: "ask two" });
+  const [next] = await once(session, "form");
+  session.answerForm(next.key, new Map(next.fields.map((field) => [field.id, null])));
+  await second.done;
+  assert.equal(last(), 'Got {"action":"decline"}');
+
+  const third = session.submit({ text: "ask one" });
+  await once(session, "form");
+  const closed = once(session, "form_closed");
+  session.abort();
+  assert.equal((await closed)[2], "abort");
+  assert.deepEqual(await third.done, { stopReason: "cancelled" });
+  assert.equal(session.forms.size, 0);
+
+  await session.submit({ text: "ask url" }).done;
+  assert.equal(last(), 'Got {"action":"error -32602"}');
+});
+
 test("stopping answers open permissions with cancelled", async (t) => {
   const session = await open(t);
   const prompt = session.submit({ text: "run rm" });

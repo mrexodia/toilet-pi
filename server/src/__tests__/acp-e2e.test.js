@@ -122,6 +122,31 @@ describe('ACP agents on the hub', () => {
     expect(all.map(m => m.text)).toEqual(['many', ...Array.from({ length: 650 }, (_, i) => `line ${i + 1}`)])
   })
 
+  it('answers questions from the web', async () => {
+    const { session, web, guid, input } = await fixture()
+    input('ask two')
+    const question = await web.text('❓')
+    expect(question.stopReason).toBe('permission')
+    expect(question.text).toContain('**1. Which colours?** (several are fine)\n- `1` red\n- `2` blue\n- `3` yellow\n- or your own words')
+    expect(question.text).toContain('such as `1: 1, 2: 1`')
+    input('the blue one')
+    await web.text("I can't tell which question that answers.")
+    input('1: 2, teal')
+    await web.text('Still open:\n- 2. Which pet?')
+    const last = input('2: dog')
+    await web.text('✅ Answered:\n- Which colours? → blue, teal\n- Which pet? → dog')
+    await web.text('Got {"action":"accept","content":{"q1":["2"],"q1_other":"teal","q2":"2"}}')
+    expect(await web.find(m => m.type === 'input_receipt' && m.receipt.inputId === last && m.receipt.state === 'delivered')).toBeTruthy()
+    await web.event('busy', event => event.busy === false)
+    expect(session.items.filter(item => item.type === 'user')).toHaveLength(1)
+    expect(await web.snapshot(guid)).toMatchObject({ busy: false, activeTools: [], queuedInputs: [] })
+
+    input('ask one')
+    await web.text('**How should I do it?**\n- `1` careful\n- `2` fast\n\nReply with a number.')
+    input('skip')
+    await web.text('Got {"action":"decline"}')
+  })
+
   it('answers a permission prompt from the web', async () => {
     const { session, web, guid, input } = await fixture()
     input('run echo hi')

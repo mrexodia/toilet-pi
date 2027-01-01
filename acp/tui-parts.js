@@ -1,6 +1,7 @@
 /** What the terminal chat is drawn from. Every line must fit the given width: pi-tui refuses longer ones. */
 
 import { fuzzyFilter, Input, isKeyRelease, Markdown, matchesKey, SelectList, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { answerText, problemWith } from "./form.js";
 import { oneLine, toolHeader } from "./tools.js";
 
 const plain = Boolean(process.env.NO_COLOR);
@@ -223,5 +224,173 @@ export class PermissionPrompt {
     const shown = body.length > 30 ? [...body.slice(0, 29), color.yellow(`… ${body.length - 29} more lines not shown`)] : body;
     return ["", ...marked("", oneLine(title), width, (line) => color.bold(color.yellow(line))), ...shown.map((line) => truncateToWidth(`  ${line}`, width)), "", ...this.#list.render(width),
       truncateToWidth(color.dim(`Enter or number to answer · Esc to stop the agent${this.#waiting > 0 ? ` · ${this.#waiting} more waiting` : ""}`), width)];
+  }
+}
+
+const MAX_ROWS = 12;
+
+/** Asks the questions of one form, one at a time, and shows the answers before they are sent. */
+export class FormPrompt {
+  focused = true;
+  #entry;
+  #agentName;
+  #waiting;
+  #typingUntil;
+  #onAnswer;
+  #onStop;
+  #onTyping;
+  #answers = new Map();
+  /** The question on screen; one past the last is the overview. */
+  #index = 0;
+  #cursor = 0;
+  #checked = new Set();
+  #text = "";
+  /** Where your own words are typed, while they are. */
+  #input = null;
+  #problem = "";
+
+  /** @param {{ entry: object, agentName: string, waiting: number, lastKeyAt: number, onAnswer: (answers: Map<string, object | null> | null) => void, onStop: () => void, onTyping: (data: string) => void }} options */
+  constructor({ entry, agentName, waiting, lastKeyAt, onAnswer, onStop, onTyping }) {
+    this.#entry = entry;
+    this.#agentName = agentName;
+    this.#waiting = waiting;
+    this.#typingUntil = lastKeyAt + TYPING_MS;
+    this.#onAnswer = onAnswer;
+    this.#onStop = onStop;
+    this.#onTyping = onTyping;
+    this.#show(0);
+  }
+
+  get #field() { return this.#entry.fields[this.#index]; }
+
+  /** What can be chosen: options, your own words, and not answering. */
+  get #rows() {
+    const field = this.#field;
+    if (!field) return [{ label: "Send these answers", run: () => this.#onAnswer(this.#answers) }, { label: "Change them", run: () => this.#show(0) }];
+    const own = field.other ? [{ label: this.#text ? `Your own words: ${oneLine(this.#text)}` : "Your own words…", checked: this.#text !== "", run: () => (field.many && this.#text ? this.#finish() : this.#type()), toggle: () => (this.#text ? (this.#text = "") : this.#type()) }] : [];
+    return [
+      ...field.options.map((option) => ({
+        label: option.label, description: option.description, checked: this.#checked.has(option),
+        run: () => {
+          if (!field.many) this.#checked = new Set([option]), this.#text = "";
+          else if (this.#checked.size === 0 && !this.#text) this.#checked.add(option);
+          this.#finish();
+        },
+        toggle: () => { if (!this.#checked.delete(option)) this.#checked.add(option); },
+      })),
+      ...own,
+      field.required ? { label: "Decline to answer", quiet: true, run: () => this.#onAnswer(null) } : { label: "Skip this question", quiet: true, run: () => this.#answer(null) },
+    ];
+  }
+
+  #show(index) {
+    this.#index = index;
+    this.#problem = "";
+    this.#input = null;
+    this.#cursor = 0;
+    this.#checked = new Set();
+    this.#text = "";
+    const field = this.#field;
+    if (!field) return;
+    const before = this.#answers.get(field.id);
+    const defaults = [field.schema.default ?? []].flat();
+    if (before === undefined) {
+      for (const option of field.options) if (defaults.includes(option.value)) this.#checked.add(option);
+      if (field.options.length === 0) this.#text = defaults.length > 0 ? String(defaults[0]) : "";
+    } else if (before !== null) { this.#checked = new Set(before.picked); this.#text = before.text; }
+    const chosen = this.#rows.findIndex((row) => row.checked);
+    this.#cursor = before === null ? this.#rows.length - 1 : Math.max(0, chosen);
+    if (field.options.length === 0 && before !== null) this.#type();
+  }
+
+  #type() {
+    this.#input = new Input();
+    this.#input.focused = true;
+    this.#input.setValue(this.#text);
+    this.#input.handleInput("\x05");
+  }
+
+  #finish() { this.#answer({ picked: this.#field.options.filter((each) => this.#checked.has(each)), text: this.#text }); }
+
+  #answer(answer) {
+    this.#problem = problemWith(this.#field, answer) ?? "";
+    if (this.#problem) return;
+    this.#answers.set(this.#field.id, answer);
+    if (this.#entry.fields.length === 1) this.#onAnswer(this.#answers); else this.#show(this.#index + 1);
+  }
+
+  #typed() {
+    const text = this.#input.getValue().trim(), field = this.#field;
+    if (field.options.length === 0) return this.#answer(text === "" && !field.required ? null : { picked: [], text });
+    this.#input = null;
+    this.#text = text;
+    if (!text) return;
+    if (field.many) return;
+    this.#checked.clear();
+    this.#answer({ picked: [], text });
+  }
+
+  invalidate() {}
+  handleInput(data) {
+    if (isKeyRelease(data)) return;
+    if (Date.now() < this.#typingUntil && !matchesKey(data, "escape")) {
+      this.#typingUntil = Date.now() + TYPING_MS;
+      if (!matchesKey(data, "enter")) this.#onTyping(data);
+      return;
+    }
+    if (matchesKey(data, "left") && this.#index > 0 && !this.#input?.getValue()) return this.#show(this.#index - 1);
+    if (this.#input) {
+      if (matchesKey(data, "enter")) this.#typed();
+      else if (!matchesKey(data, "escape")) { this.#problem = ""; this.#input.handleInput(data); }
+      else if (this.#field.options.length > 0) this.#input = null;
+      else this.#onStop();
+      return;
+    }
+    const rows = this.#rows;
+    const many = this.#field?.many;
+    if (matchesKey(data, "escape")) this.#onStop();
+    else if (matchesKey(data, "up")) this.#cursor = (this.#cursor + rows.length - 1) % rows.length;
+    else if (matchesKey(data, "down")) this.#cursor = (this.#cursor + 1) % rows.length;
+    else if (matchesKey(data, "enter")) rows[this.#cursor].run();
+    else if (many && data === " ") { this.#problem = ""; rows[this.#cursor].toggle?.(); }
+    else if (/^[1-9]$/.test(data) && rows[Number(data) - 1]) {
+      this.#cursor = Number(data) - 1;
+      const row = rows[this.#cursor];
+      if (many && row.toggle) row.toggle(); else row.run();
+    }
+  }
+
+  render(width) {
+    const { message, fields } = this.#entry;
+    const field = this.#field;
+    const progress = fields.length === 1 ? "" : field ? ` · question ${this.#index + 1} of ${fields.length}` : " · your answers";
+    const lines = ["", ...marked("", `${this.#agentName} asks${message ? `: ${oneLine(message)}` : ""}${progress}`, width, color.dim)];
+    if (field) {
+      lines.push(...field.title.split("\n").flatMap((line) => marked("", line, width, (part) => color.bold(color.yellow(part)))));
+      if (field.description) lines.push(...marked("", field.description, width, color.dim));
+    } else for (const each of fields) lines.push(...marked("", oneLine(each.title), width), ...marked("  ", answerText(this.#answers.get(each.id)), width, color.cyan));
+    lines.push("");
+    if (!this.#input || field.options.length > 0) lines.push(...this.#drawRows(width));
+    if (this.#input) lines.push(...this.#input.render(width));
+    if (this.#problem) lines.push(...marked("", this.#problem, width, color.red));
+    const keys = this.#input ? ["Enter to answer", field.options.length > 0 ? "Esc to go back to the list" : "Esc to stop the agent"]
+      : [field?.many ? "Space or number to mark · Enter when done" : "Enter or number to choose", "Esc to stop the agent"];
+    if (this.#index > 0) keys.splice(1, 0, "← previous question");
+    if (this.#waiting > 0) keys.push(`${this.#waiting} more waiting`);
+    return [...lines, ...marked("", keys.join(" · "), width, color.dim)];
+  }
+
+  #drawRows(width) {
+    const rows = this.#rows;
+    const first = Math.max(0, Math.min(this.#cursor - Math.floor(MAX_ROWS / 2), rows.length - MAX_ROWS));
+    const lines = rows.slice(first, first + MAX_ROWS).flatMap((row, offset) => {
+      const index = first + offset;
+      const here = index === this.#cursor && !this.#input;
+      const mark = this.#field?.many && row.toggle ? (row.checked ? "[x] " : "[ ] ") : "";
+      const style = here ? (text) => color.cyan(color.bold(text)) : row.quiet ? color.dim : undefined;
+      const marker = `${here ? color.cyan("→ ") : "  "}${mark}${index + 1}. `;
+      return [...marked(marker, row.label, width, style), ...(row.description ? marked(" ".repeat(visibleWidth(marker)), row.description, width, color.dim) : [])];
+    });
+    return rows.length > MAX_ROWS ? [...lines, color.dim(truncateToWidth(`  (${this.#cursor + 1}/${rows.length})`, width))] : lines;
   }
 }

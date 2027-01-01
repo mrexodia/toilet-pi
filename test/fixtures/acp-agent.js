@@ -87,6 +87,27 @@ async function prompt({ sessionId, prompt: blocks }) {
         say(sessionId, ok ? "Ran it." : "Not run.");
         break;
       }
+      case "ask": {
+        // The form agy sends for its ask_question tool.
+        const call = { toolCallId: `ask-${stepId}`, kind: "other", title: "Run ask_question" };
+        const options = (...titles) => titles.map((title, index) => ({ const: String(index + 1), title }));
+        const other = { type: "string", title: "Other", description: "Optional free-form answer" };
+        const forms = {
+          two: { q1: { type: "array", title: "Which colours?", items: { anyOf: options("red", "blue", "yellow") } }, q1_other: other, q2: { type: "string", title: "Which pet?", oneOf: options("cat", "dog") }, q2_other: other },
+          one: { strategy: { type: "string", enum: ["careful", "fast"] } },
+          url: {},
+        };
+        const kind = text.split(" ")[1];
+        update(sessionId, "tool_call", { ...call, status: "in_progress" });
+        const answer = await peer.request("elicitation/create", {
+          sessionId, toolCallId: call.toolCallId, mode: kind === "url" ? "url" : "form", message: kind === "one" ? "How should I do it?" : "The agent has 2 questions.",
+          requestedSchema: { type: "object", properties: forms[kind], ...(kind === "one" ? { required: ["strategy"] } : {}) },
+        }).catch((error) => ({ action: `error ${error.code}` }));
+        if (cancelled) return { stopReason: "cancelled" };
+        update(sessionId, "tool_call_update", { ...call, status: "completed" });
+        say(sessionId, `Got ${JSON.stringify(answer)}`);
+        break;
+      }
       case "plan":
         update(sessionId, "plan", { entries: [{ content: "one", status: "in_progress" }, { content: "two", status: "pending" }] });
         update(sessionId, "plan", { entries: [{ content: "one", status: "completed" }, { content: "two", status: "completed" }] });

@@ -10,7 +10,8 @@ import { clipboardImage } from "./images.js";
 import { needsSignIn, openSession } from "./main.js";
 import { optionChoices } from "./session.js";
 import { oneLine } from "./tools.js";
-import { color, duration, editorTheme, itemView, Lines, PermissionPrompt, Picker, spread } from "./tui-parts.js";
+import { answerText, ASKS } from "./form.js";
+import { color, duration, editorTheme, FormPrompt, itemView, Lines, PermissionPrompt, Picker, spread } from "./tui-parts.js";
 
 const AGAIN_MS = 1_500;
 const COMMANDS = [
@@ -141,6 +142,13 @@ export class ChatUi {
       if (by === "remote") this.#say(`${/^reject/.test(option?.kind) ? "✗" : "✓"} ${oneLine(option?.name)} · answered on the web`);
       this.#layout();
     });
+    on("form", () => this.#layout());
+    on("form_closed", ({ fields }, answers, by) => {
+      const where = by === "remote" ? " · answered on the web" : "";
+      if (answers) this.#say(fields.map((field) => `${oneLine(field.title)} → ${answerText(answers.get(field.id))}`).join("\n") + where);
+      else if (["local", "remote"].includes(by)) this.#say(`Questions skipped${where && " on the web"}`);
+      this.#layout();
+    });
     for (const event of ["config", "usage"]) on(event, () => this.#refresh());
     on("title", () => { this.#title(); this.#refresh(); });
     on("commands", () => this.#commands());
@@ -201,16 +209,15 @@ export class ChatUi {
 
   /** What sits under the conversation: a question if there is one, otherwise the input. */
   #layout() {
-    const [entry] = this.#session?.permissions.values() ?? [];
+    const open = [...this.#session?.permissions.values() ?? [], ...this.#session?.forms.values() ?? []];
+    const [entry] = open;
     if (entry !== this.#prompt?.entry) {
+      const shared = { entry, waiting: open.length - 1, lastKeyAt: this.#lastKeyAt, onStop: () => this.#stopAgent(), onTyping: (data) => this.#editor.handleInput(data) };
       this.#prompt = entry ? {
         entry,
-        view: new PermissionPrompt({
-          entry, waiting: this.#session.permissions.size - 1, lastKeyAt: this.#lastKeyAt,
-          onAnswer: (optionId) => this.#session.answerPermission(entry.key, optionId),
-          onStop: () => this.#stopAgent(),
-          onTyping: (data) => this.#editor.handleInput(data),
-        }),
+        view: entry.fields
+          ? new FormPrompt({ ...shared, agentName: this.#agentName, onAnswer: (answers) => this.#session.answerForm(entry.key, answers) })
+          : new PermissionPrompt({ ...shared, onAnswer: (optionId) => this.#session.answerPermission(entry.key, optionId) }),
       } : null;
     }
     const focus = this.#prompt?.view ?? this.#picker ?? this.#editor;
@@ -479,7 +486,7 @@ export async function runTui(options, terminal) {
   const cancelled = Symbol();
   let session = null, hub = null, reason;
   try {
-    const agent = { ...options.agent, clientCapabilities: { auth: { terminal: true } } };
+    const agent = { ...options.agent, clientCapabilities: { auth: { terminal: true }, ...ASKS } };
     const opening = openSession({ ...options, agent }, async (sessions) => {
       const sessionId = await ui.chooseSession(sessions);
       if (sessionId === null) ui.quit("user");

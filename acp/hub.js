@@ -1,6 +1,6 @@
 /**
  * Connects an AcpSession to the Toilet-Pi server as an interactive runner: the web shows the conversation, sends
- * messages, picks models and answers permission prompts. It works against servers that know nothing about ACP.
+ * messages, picks models and answers permission prompts and questions. It works against servers that know nothing about ACP.
  */
 
 import { randomUUID } from "node:crypto";
@@ -8,8 +8,9 @@ import { hostname } from "node:os";
 import { buildEarlierPage, buildHistoryPage } from "../history-page.js";
 import { createRunnerConnection } from "../runner-socket.js";
 import { buildConnectUrl, parseToiletPiInput, readToiletPiConfig, redactUrlTokens } from "../toilet-pi-config.js";
+import { answerText, readReply } from "./form.js";
 import { launchAgent } from "./launch.js";
-import { toolHeader } from "./tools.js";
+import { oneLine, toolHeader } from "./tools.js";
 
 const HELLO_MESSAGES = 300;
 const HELLO_CHARS = 900_000;
@@ -78,6 +79,8 @@ export class HubRunner {
   #configuring = false;
   #contextWindow = null;
   #lastPermissionClosedAt = 0;
+  /** What the web has answered of the open form so far. */
+  #answers = new Map();
   #unsubscribe = [];
   #launchId;
   #canLaunch = process.env.TOILET_PI_DISABLE_LAUNCH !== "1";
@@ -129,6 +132,8 @@ export class HubRunner {
     on("input", (inputId, state) => { if (this.#inputs.has(inputId)) this.#publish(inputId, state); });
     on("permission", (entry) => this.#onPermission(entry));
     on("permission_closed", (entry, option, by) => this.#onPermissionClosed(entry, option, by));
+    on("form", () => { if (this.#session.forms.size === 1) this.#askForm(); });
+    on("form_closed", (entry, answers, by) => this.#onFormClosed(entry, answers, by));
     on("title", () => this.#emitName());
     on("usage", () => {
       const { used, size, cost } = this.#session.usage;
@@ -179,6 +184,7 @@ export class HubRunner {
     clearTimeout(this.#streamTimer);
     this.#streamTimer = null;
     this.#inputs.clear();
+    this.#answers.clear();
     this.#collect();
     void this.#connection.connect(true, "session changed").catch((error) => this.#log(String(error)));
   }
@@ -214,7 +220,7 @@ export class HubRunner {
     this.#emit({ type: "message", message });
   }
 
-  /** Something the hub says itself, about permissions. */
+  /** Something the hub says itself, about permissions and questions. */
   #say(message) { this.#push({ entryId: `toilet-pi-${randomUUID()}`, timestamp: Date.now(), role: "assistant", stopReason: "stop", ...message }); }
 
   #toolStart(item) { this.#emit({ type: "tool_start", toolCallId: item.call.toolCallId, toolName: item.tool.toolName, args: capArgs(item.tool.args) }); }
@@ -312,6 +318,53 @@ export class HubRunner {
     return true;
   }
 
+  // --- questions, one form at a time
+
+  #askForm() {
+    const [{ message, fields }] = this.#session.forms.values();
+    const questions = fields.map((field, index) => [
+      `**${fields.length > 1 ? `${index + 1}. ` : ""}${field.title}**${field.many ? " (several are fine)" : ""}`,
+      ...(field.description ? [field.description] : []),
+      ...field.options.map((option, number) => `- \`${number + 1}\` ${option.label}${option.description ? `: ${option.description}` : ""}`),
+      ...(field.other ? ["- or your own words"] : []),
+    ].join("\n"));
+    const example = fields.map((field, index) => `${index + 1}: ${field.options.length > 0 ? 1 : "your answer"}`).join(", ");
+    const [only] = fields;
+    const how = fields.length > 1 ? `Reply with your answers, such as \`${example}\`` : only.options.length > 0 ? `Reply with a number${only.many ? ", or several such as `1, 2`" : ""}${only.other ? ", or your own words" : ""}` : "Reply with your answer";
+    this.#say({ stopReason: "permission", text: cap([`❓ ${this.#session.agentName} asks${message ? `: ${message}` : ""}`, ...questions, `${how}. \`skip\` leaves ${fields.length > 1 ? "them all" : "it"} unanswered.`].join("\n\n")) });
+  }
+
+  #onFormClosed({ fields }, answers, by) {
+    this.#answers.clear();
+    const where = by === "local" ? " in the terminal" : "";
+    this.#say({ text: answers ? `✅ Answered${where}:\n${fields.map((field) => `- ${oneLine(field.title)} → ${answerText(answers.get(field.id))}`).join("\n")}` : ["local", "remote"].includes(by) ? `Questions skipped${where}.` : "The questions were withdrawn." });
+    if (this.#session.forms.size > 0) this.#askForm();
+  }
+
+  /** While a question is open, what the web sends is the answer. Commands still go to the agent. */
+  #answerForm(inputId, text) {
+    const [entry] = this.#session.forms.values();
+    if (text.trim() === "" || /^\/[\w-]+(\s|$)/.test(text)) return false;
+    this.#publish(inputId, "running");
+    this.#push({ entryId: `toilet-pi-${randomUUID()}`, timestamp: Date.now(), role: "user", text: text.trim(), remoteInputId: inputId });
+    const word = text.trim().toLowerCase();
+    const open = () => entry.fields.flatMap((field, index) => (this.#answers.has(field.id) ? [] : [{ field, number: index + 1 }]));
+    try {
+      if (word === "skip") this.#session.answerForm(entry.key, null, "remote");
+      else {
+        const done = word === "done" && this.#answers.size > 0;
+        if (!done) for (const [id, answer] of readReply(entry.fields, text)) this.#answers.set(id, answer);
+        if (open().length > 0 && (!done || open().some(({ field }) => field.required))) {
+          this.#say({ stopReason: "permission", text: `Still open:\n${open().map(({ field, number }) => `- ${number}. ${oneLine(field.title)}`).join("\n")}\n\nAnswer these too${open().some(({ field }) => field.required) ? "" : ", or reply `done` to leave them out"}.` });
+        } else this.#session.answerForm(entry.key, new Map(this.#answers), "remote");
+      }
+    } catch (error) {
+      this.#say({ stopReason: "permission", text: `${error.message} ${entry.fields.length > 1 ? "Start each answer with the number of its question, such as `1: 2`." : ""}`.trim() });
+    }
+    this.#publish(inputId, "settled");
+    return true;
+  }
+
   // --- from the server
 
   #dispatch(inputId, text, mode) {
@@ -321,6 +374,7 @@ export class HubRunner {
       this.#publish(inputId, "submitted");
       if (this.#maybeVerdict(inputId, text)) return;
     }
+    if (this.#session.forms.size > 0 && mode !== "followUp" && this.#answerForm(inputId, text)) return;
     if (this.#configuring || this.#session.closed || (this.#session.busy && mode === "prompt")) {
       this.#publish(inputId, "submitted");
       this.#publish(inputId, "failed");

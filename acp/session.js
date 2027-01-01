@@ -1,10 +1,10 @@
 /**
  * One conversation with an ACP agent, and the single owner of its process. Two processes on the same session drift
  * apart without noticing, so the terminal, an editor and the web are all views of this one object: they submit
- * prompts and answer permissions here, and follow its events.
+ * prompts, answer permissions and questions here, and follow its events.
  *
  * Events: `opened` (another conversation is on screen; redraw everything), `item` (item, "add" | "update" | "done"),
- * `busy`, `queue`, `input` (inputId, state), `permission`, `permission_closed`, `config` (true when set from here), `usage`, `title`, `commands`,
+ * `busy`, `queue`, `input` (inputId, state), `permission`, `permission_closed`, `form`, `form_closed` (entry, answers, by), `config` (true when set from here), `usage`, `title`, `commands`,
  * `closed` (the agent process is gone).
  */
 
@@ -12,6 +12,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { spawnRuntimeCommand } from "../runtime-process.js";
+import { formContent, readForm } from "./form.js";
 import { RpcError, RpcPeer } from "./rpc.js";
 import { clean, contentText, describeTool, isDone, oneLine, planText } from "./tools.js";
 
@@ -74,6 +75,7 @@ export class AcpSession extends EventEmitter {
     this.busy = false;
     this.queue = [];
     this.permissions = new Map();
+    this.forms = new Map();
     /** An editor in front of this session takes what the terminal can't: other requests, and every raw update. */
     this.front = null;
     /** What to do about an expired sign-in. */
@@ -135,7 +137,7 @@ export class AcpSession extends EventEmitter {
 
   #onClosed() {
     clearTimeout(this.#quietTimer);
-    for (const entry of [...this.permissions.values()]) this.#closePermission(entry, null, "agent");
+    this.#dismiss("agent");
     this.emit("closed", { expected: this.#closing });
   }
 
@@ -395,7 +397,7 @@ export class AcpSession extends EventEmitter {
     const { result, error } = turn.prompts.at(-1).outcome;
     const stopReason = result?.stopReason;
     const cancelled = stopReason === "cancelled" || (error && turn.stopping);
-    for (const entry of [...this.permissions.values()]) this.#closePermission(entry, null, "agent");
+    this.#dismiss("agent");
     if (cancelled) for (const item of this.state.tools.values()) if (!item.done) this.#toolUpdate({ toolCallId: item.call.toolCallId, status: "cancelled" });
     if (this.state.plan?.changed) this.#planMessage();
     this.#turn = null;
@@ -427,12 +429,12 @@ export class AcpSession extends EventEmitter {
     this.#turn.stopping = true;
     this.notify("session/cancel", { sessionId: this.sessionId });
     // ACP: a cancelled turn's permission requests must be answered "cancelled".
-    for (const entry of [...this.permissions.values()]) this.#closePermission(entry, null, "abort");
+    this.#dismiss("abort");
     this.emit("busy", true, this.#turn);
     return true;
   }
 
-  // --- permissions -------------------------------------------------------------------------------------------------
+  // --- permissions and questions -------------------------------------------------------------------------------------------------
 
   /** The first answer wins, wherever it comes from. `optionId` null dismisses the request without a choice. */
   answerPermission(key, optionId, by = "local") {
@@ -449,11 +451,45 @@ export class AcpSession extends EventEmitter {
     this.emit("permission_closed", entry, option, by);
   }
 
+  /** The first answers win here too. `answers` null declines to answer. */
+  answerForm(key, answers, by = "local") {
+    const entry = this.forms.get(key);
+    if (!entry) return false;
+    const given = answers && [...answers.values()].some(Boolean) ? answers : null;
+    this.#closeForm(entry, given ? { action: "accept", content: formContent(entry.fields, given) } : { action: "decline" }, given, by);
+    return true;
+  }
+
+  #closeForm(entry, response, answers, by) {
+    if (!this.forms.delete(entry.key)) return;
+    entry.resolve(response);
+    this.emit("form_closed", entry, answers, by);
+  }
+
+  /** Nobody has to answer any more: everything that is open, or what belongs to one tool call. */
+  #dismiss(by, belongs = () => true) {
+    for (const entry of [...this.permissions.values()]) if (belongs(entry)) this.#closePermission(entry, null, by);
+    for (const entry of [...this.forms.values()]) if (belongs(entry)) this.#closeForm(entry, { action: "cancel" }, null, by);
+  }
+
   #onRequest(method, params, id) {
     if (method === "session/request_permission" && params.sessionId === this.sessionId) return this.#askPermission(params, id);
     if (this.front) return this.front.request(method, params, id);
     if (method === "session/request_permission") return { outcome: { outcome: "cancelled" } };
+    if (method === "elicitation/create") return this.#askForm(params, id);
     throw new RpcError(-32601, `Method not found: ${method}`);
+  }
+
+  #askForm(params, id) {
+    const form = params.mode === "form" && params.sessionId === this.sessionId ? readForm(params) : null;
+    // The agent can still ask in its own way, such as in the conversation.
+    if (!form) throw new RpcError(-32602, "This form is not supported");
+    if (this.#turn?.stopping) return { action: "cancel" };
+    return new Promise((resolve) => {
+      const entry = { key: randomUUID(), id, ...form, toolCallId: params.toolCallId ?? null, resolve };
+      this.forms.set(entry.key, entry);
+      this.emit("form", entry);
+    });
   }
 
   #askPermission(params, id) {
@@ -475,8 +511,8 @@ export class AcpSession extends EventEmitter {
 
   #onNotification(method, params) {
     if (method === "$/cancel_request") {
-      const entry = [...this.permissions.values()].find((each) => each.id === params.requestId);
-      if (entry) return this.#closePermission(entry, null, "agent");
+      const withdrawn = (entry) => entry.id === params.requestId;
+      if ([...this.permissions.values(), ...this.forms.values()].some(withdrawn)) return this.#dismiss("agent", withdrawn);
     }
     this.front?.notification(method, params);
     if (method !== "session/update" || !params.update) return;
@@ -597,7 +633,7 @@ export class AcpSession extends EventEmitter {
     if (item.done && !wasDone) {
       item.endedAt = Date.now();
       // Nothing is left to approve, for example when the agent gave up waiting.
-      for (const entry of [...this.permissions.values()]) if (entry.toolCallId === update.toolCallId) this.#closePermission(entry, null, "agent");
+      this.#dismiss("agent", (entry) => entry.toolCallId === update.toolCallId);
       if (!this.#opening) this.emit("item", item, "done");
     } else if (!first && !this.#opening) this.emit("item", item, "update");
   }

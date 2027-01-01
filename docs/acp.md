@@ -42,6 +42,8 @@ If the agent is not signed in, the chat first asks how to sign in; `/login` open
 
 A permission prompt can be answered in the terminal or on the web; the first answer counts. On the web, reply `yes`, `no`, or `always` (when offered), with the ID shown when several prompts are open.
 
+When the agent asks questions, the terminal shows them one at a time: choose with the arrow keys or a number, or type your own words where the agent allows it. With several questions you see all answers before they are sent, and ← goes back. On the web, reply with the number of an option or your own words; for several questions, start each answer with the number of its question, such as `1: 2, 2: something else`. `skip` leaves them unanswered. In an editor, they only appear if the editor supports ACP elicitation forms; otherwise agents such as `agy` print them and wait for your next message.
+
 ## New sessions from the web
 
 With an ACP session selected, **+** starts the same agent in the folder you enter, with the same command and arguments. So a session started from `toilet-pi agy` does not ask for permission either. It has no terminal, keeps running when the first session ends, and stops when you close it on the web. To pick it up in a terminal afterwards, use `--resume` in its folder.

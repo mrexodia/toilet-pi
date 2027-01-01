@@ -113,6 +113,16 @@ test("a permission answered on the web closes in the editor, and the other way a
   assert.equal(asked.length, 2);
 });
 
+test("questions go to the editor", async (t) => {
+  const { editor, prompt, until } = await fixture(t);
+  editor.onRequest = (method, params) => {
+    assert.deepEqual([method, params.mode], ["elicitation/create", "form"]);
+    return { action: "accept", content: { q2: "1" } };
+  };
+  await prompt("ask two");
+  await until(([, , text]) => text === 'Got {"action":"accept","content":{"q2":"1"}}');
+});
+
 test("stopping in the editor cancels the turn", async (t) => {
   const { editor, prompt, sessionId, until } = await fixture(t);
   const slow = prompt("slow"), queued = prompt("echo never");
