@@ -6,10 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createModels } from "@earendil-works/pi-ai";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { WebSocketServer } from "ws";
 import type { Agent } from "../src/host.ts";
+import { Optchat } from "../src/optchat/index.ts";
 import { Runner } from "../src/runner.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -167,4 +168,62 @@ test("the web pages earlier messages than the hello has", async (t) => {
 		more = history.hasMore;
 	}
 	assert.deepEqual(held.map((m: any) => m.text), Array.from({ length: 700 }, (_, i) => `text ${i}`));
+});
+
+test("a real turn reaches the hub: busy, streamed answer, tool start and end, messages, idle", async (t) => {
+	const home = await mkdtemp(join(tmpdir(), "optchat-runner-turn-"));
+	await mkdir(join(home, ".optchat"));
+	const registry = createRegistry();
+	Optchat.install(registry, { home });
+	const faux = fauxProvider();
+	faux.appendResponses(Array.from({ length: 50 }, () => (ctx: { messages: { role: string; content: unknown }[] }) => {
+		const last = ctx.messages.at(-1);
+		const text = typeof last?.content === "string" ? last.content : JSON.stringify(last?.content ?? "");
+		if (text.includes("Compaction: ")) return fauxAssistantMessage("summary");
+		if (last?.role === "toolResult") return fauxAssistantMessage("It is today.");
+		return fauxAssistantMessage([fauxThinking("check the date"), fauxToolCall("date", { id: 0 })], { stopReason: "toolUse" });
+	}));
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const harness = await Harness.open(new MemoryStorage(), { models, registry, onReport: () => {} }, context);
+	const root = await harness.root(context, { agent: { model: { provider: "faux", modelId: "faux-1" }, cwd: home } });
+	const optchat = new Optchat(harness, root, { home, onReport: () => {} });
+	harness.resume();
+	await optchat.start();
+	const agent = { home, harness, root, optchat, modelRuntime: { getModel: () => undefined } } as unknown as Agent;
+	const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+	await once(server, "listening");
+	const connected = once(server, "connection");
+	const runner = new Runner({ agent, connectUrl: `ws://127.0.0.1:${(server.address() as AddressInfo).port}/connect?token=test`, log: () => {} });
+	t.after(async () => {
+		await runner.stop();
+		for (const client of server.clients) client.terminate();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		await optchat.stop();
+		await harness.close(context);
+		await rm(home, { recursive: true, force: true });
+	});
+	await runner.start();
+	const [socket] = await connected;
+	const events: any[] = [];
+	socket.on("message", (data: unknown) => {
+		const m = JSON.parse(String(data));
+		if (m.event !== undefined) events.push(m.event);
+	});
+	socket.send(JSON.stringify({ type: "control_command", operation: "send", sessionGuid: runner.sessionGuid, inputId: "hub-1", text: "what day is it?", mode: "followUp" }));
+	const states = () => events.filter((e) => e.type === "input_status" && e.input.inputId === "hub-1").map((e) => e.input.state);
+	await until(() => states().includes("settled") && events.some((e) => e.type === "busy" && e.busy === false));
+	const types = events.map((e) => e.type);
+	const at = (type: string, pred: (e: any) => boolean = () => true) => events.findIndex((e) => e.type === type && pred(e));
+	assert.ok(at("busy", (e) => e.busy) >= 0, "the hub sees the agent busy");
+	const user = at("message", (e) => e.message.role === "user");
+	assert.ok(user >= 0 && events[user].message.remoteInputId === "hub-1", "the user's message carries the hub's input id");
+	assert.ok(at("tool_start", (e) => e.toolName === "date") > user);
+	assert.ok(at("tool_end", (e) => e.toolName === "date" && e.isError === false) > at("tool_start"));
+	const answers = events.filter((e) => e.type === "message" && e.message.role === "assistant");
+	assert.equal(answers.length, 2);
+	assert.ok(JSON.stringify(answers[1].message).includes("It is today."));
+	assert.ok(types.includes("usage"));
+	assert.ok(at("busy", (e) => e.busy === false) > at("message", (e) => JSON.stringify(e.message).includes("It is today.")), "idle comes last");
+	assert.deepEqual(states(), ["submitted", "running", "settled"]);
 });

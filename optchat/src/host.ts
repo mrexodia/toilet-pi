@@ -24,7 +24,9 @@ import {
 	wrapTool,
 } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { DatabaseSync } from "node:sqlite";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { CURRENT_SQLITE_SCHEMA_VERSION } from "@earendil-works/pi-durable/storage/sqlite";
 import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
 import { createBashTool, createCodingTools } from "@earendil-works/pi-durable/tools";
 import { type AgentConfig, parseChildRuntime, parseThinkingLevel, readConfig, updateConfig } from "./config.ts";
@@ -240,6 +242,31 @@ function openRequestLog(home: string, config: AgentConfig, report: (error: unkno
 	}
 }
 
+/**
+ * A newer pi-durable upgrades the store in place and one way: the old version cannot open it after. Before that,
+ * copy it, once per schema version, next to it as `agent.sqlite.schema-vN.bak`, so going back is a file copy.
+ */
+export async function backupBeforeUpgrade(file: string, report: (error: unknown) => void): Promise<string | undefined> {
+	if (!existsSync(file)) return undefined;
+	const db = new DatabaseSync(file, { readOnly: true });
+	try {
+		const row = db.prepare("SELECT version FROM durable_schema").get() as { version: number } | undefined;
+		if (row === undefined || row.version >= CURRENT_SQLITE_SCHEMA_VERSION) return undefined;
+		const backup = `${file}.schema-v${row.version}.bak`;
+		if (existsSync(backup)) return backup;
+		// VACUUM INTO writes one consistent file, the WAL included.
+		db.exec(`VACUUM INTO '${backup.replaceAll("'", "''")}'`);
+		report(new Error(`upgrading the store from schema ${row.version} to ${CURRENT_SQLITE_SCHEMA_VERSION}; the old one is kept at ${backup}`));
+		return backup;
+	} catch (error) {
+		// A store without the table is new or not durable's: let the open decide.
+		if (error instanceof Error && /no such table/.test(error.message)) return undefined;
+		throw error;
+	} finally {
+		db.close();
+	}
+}
+
 async function openReadOnlyAgent(
 	home: string,
 	config: AgentConfig,
@@ -359,7 +386,9 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
 	let storage: Awaited<ReturnType<typeof openNodeSqliteStorage>> | undefined;
 	let harness: Harness | undefined;
 	try {
-		storage = await openNodeSqliteStorage(join(home, ".optchat", "agent.sqlite"));
+		const dbFile = join(home, ".optchat", "agent.sqlite");
+		await backupBeforeUpgrade(dbFile, report);
+		storage = await openNodeSqliteStorage(dbFile);
 		const cached = withMemoryCache(modelRuntime, {
 			// ChatGPT login rejects explicit cache options even for models whose API-key endpoint supports them.
 			allowOpenAIExplicit: (model) => !modelRuntime.isUsingOAuth(model.provider),
