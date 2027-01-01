@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { once } from 'node:events'
 import { JSDOM } from 'jsdom'
+import { openTurnStart } from '../../public/history-grouping.js'
 import { WebSocket } from 'ws'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createServerCore } from '../shared/server-core.ts'
@@ -243,6 +244,7 @@ function openPage({ stored = {}, fetch, start = false } = {}) {
   w.matchMedia = () => ({ matches: false, addEventListener() {} })
   w.requestAnimationFrame = fn => { fn(); return 1 }
   w.createModelPicker = () => ({ receive() {}, sync() {} })
+  w.openTurnStart = openTurnStart
   w.groupCollapsedHistory = h => h.map(message => ({ type: 'message', message }))
   w.renderMarkdown = text => text
   w.fetch = fetch || (async () => ({ ok: true, status: 200, text: async () => '{"authenticated":true}' }))

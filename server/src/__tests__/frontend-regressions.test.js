@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { JSDOM } from 'jsdom'
+import { groupCollapsedHistory, openTurnStart } from '../../public/history-grouping.js'
 
 const html = readFileSync(new URL('../../public/index.html', import.meta.url), 'utf8')
 const source = readFileSync(new URL('../../public/app.js', import.meta.url), 'utf8')
@@ -12,6 +13,7 @@ function createUiFixture() {
   w.requestAnimationFrame = (fn) => { fn(); return 1 }
   w.createModelPicker = () => ({ receive() {}, sync() {} })
   w.groupCollapsedHistory = (h) => h.map((message) => ({ type: 'message', message }))
+  w.openTurnStart = openTurnStart
   w.renderMarkdown = (text) => text
   w.__sent = []
   w.__fetchCalls = []
@@ -47,6 +49,70 @@ function createUiFixture() {
   )
   return { dom, w }
 }
+
+describe('the folded running turn', () => {
+  const user = (text) => ({ role: 'user', text })
+  const step = (n, fields = {}) => [
+    { entryId: `a${n}`, role: 'assistant', text: '', stopReason: 'toolUse' },
+    { entryId: `t${n}`, role: 'toolResult', toolName: 'edit', toolCallId: `c${n}`, text: 'ok', ...fields },
+  ]
+  const answer = (text) => ({ role: 'assistant', text, stopReason: 'stop' })
+  const running = (n) => ({ toolCallId: `c${n}`, toolName: 'task' })
+  const open = (history, extra = {}) => {
+    const { dom, w } = createUiFixture()
+    w.groupCollapsedHistory = groupCollapsedHistory
+    w.__test.setup([{ hostId: 'h1', connected: true, sessions: [{ sessionGuid: 's1', cwd: '/r', owner: 'interactive' }] }])
+    w.__test.setCollapseLiveTurnDetails(true)
+    w.__test.handleMessage({ type: 'session_snapshot', session: { sessionGuid: 's1', owner: 'interactive', busy: true, history, ...extra } })
+    return {
+      w, close: () => dom.window.close(),
+      events: (...events) => { for (const event of events) w.__test.handleMessage({ type: 'session_event', sessionGuid: 's1', event }); w.__test.renderSession() },
+      rows: () => [...w.document.querySelectorAll('#messages-history .message, #messages-live .message')].map(el => (el.querySelector('.tool-header') ?? el.querySelector('.message-text')).textContent),
+    }
+  }
+  const messages = (...list) => list.flat().map(message => ({ type: 'message', message }))
+
+  it('has the tools from before the page was opened', () => {
+    const { events, rows, close } = open([user('go'), ...step(1), ...step(2, { isError: true })], { activeTools: [running(3)] })
+    try {
+      expect(rows()).toEqual(['go', '3 tools called • 1 running'])
+      events({ type: 'tool_end', toolCallId: 'c3' }, ...messages(step(3)), { type: 'assistant_stream_start' }, { type: 'tool_start', ...running(4) })
+      expect(rows()).toEqual(['go', '4 tools called • 1 running'])
+      events({ type: 'tool_end', toolCallId: 'c4' }, ...messages(step(4), answer('Done')), { type: 'busy', busy: false })
+      expect(rows()).toEqual(['go', '4 tools called • 1 error', 'Done'])
+    } finally { close() }
+  })
+
+  it('continues after the agent stopped for a moment, such as to compact its context', () => {
+    const { events, rows, close } = open([user('old'), answer('Yes')], { busy: false })
+    try {
+      events({ type: 'busy', busy: true }, ...messages(user('go')), { type: 'assistant_stream_start' }, { type: 'tool_start', ...running(1) }, { type: 'tool_end', toolCallId: 'c1' }, ...messages(step(1)))
+      expect(rows()).toEqual(['old', 'Yes', 'go', '1 tool called'])
+      events({ type: 'busy', busy: false }, { type: 'busy', busy: true })
+      expect(rows()).toEqual(['old', 'Yes', 'go', '1 tool called'])
+      events({ type: 'assistant_stream_start' }, { type: 'tool_start', ...running(2) })
+      expect(rows()).toEqual(['old', 'Yes', 'go', '2 tools called • 1 running'])
+    } finally { close() }
+  })
+
+  it('leaves an earlier turn that never got an answer alone', () => {
+    const { events, rows, close } = open([user('old'), ...step(1)], { busy: false })
+    try {
+      events({ type: 'busy', busy: true }, ...messages(user('new')), { type: 'assistant_stream_start' }, { type: 'tool_start', ...running(2) })
+      expect(rows()).toEqual(['old', '1 tool called', 'new', '1 tool running'])
+    } finally { close() }
+  })
+
+  it('grows when its beginning is loaded later', () => {
+    const { w, rows, close } = open([...step(2)], { historyTrimmed: true, earlierHistory: true })
+    try {
+      w.document.querySelector('button.load-older').click()
+      const { requestId } = w.__sent.findLast(m => m.operation === 'history')
+      w.__test.handleMessage({ type: 'control_response', requestId, success: true, data: { history: { hasMore: false, complete: true, messages: [{ ...user('go'), entryId: 'u' }, ...step(1)] } } })
+      expect(rows()).toEqual(['go', '2 tools called'])
+    } finally { close() }
+  })
+})
 
 describe('earlier messages', () => {
   const message = (n) => ({ entryId: `m${n}`, role: 'assistant', text: `text ${n}`, stopReason: 'stop' })

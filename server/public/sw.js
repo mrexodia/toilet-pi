@@ -1,4 +1,4 @@
-const CACHE_NAME = 'toilet-pi-v16';
+const CACHE_NAME = 'toilet-pi-v17';
 const APP_ASSETS = [
   './',
   './index.html',

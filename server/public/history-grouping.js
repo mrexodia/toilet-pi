@@ -42,6 +42,13 @@ export function groupCollapsedHistory(history) {
 	return groups;
 }
 
+/** Where the turn that is still open at `end` starts: everything after that folds into one group. */
+export function openTurnStart(history, end = history.length) {
+	let start = end;
+	while (start > 0 && isAssistantTurnMessage(history[start - 1]) && !isFinalAssistantMessage(history[start - 1])) start -= 1;
+	return start;
+}
+
 function isAssistantTurnMessage(message) {
 	return message?.role === "assistant" || (message?.role === "toolResult" && !message.isNotification);
 }

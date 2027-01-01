@@ -1,4 +1,4 @@
-import { groupCollapsedHistory } from "./history-grouping.js";
+import { groupCollapsedHistory, openTurnStart } from "./history-grouping.js";
 import { quoteSources, renderMarkdown } from "./markdown.js";
 import { createModelPicker } from "./model-picker.js";
 
@@ -673,6 +673,7 @@ function handleMessage(message) {
 				&& !currentSession.streamingThinkingText
 				&& currentSession.activeTools.length === 0;
 			currentSession = keepEarlierMessages(currentSession, normalizeSession(message.session));
+			if (isSessionWorking()) findLiveTurn(currentSession);
 			hydrateCurrentSessionFromOverview({ authoritative: false });
 			renderSession({ forceScroll: shouldScroll, forceHistory: true });
 			updateHeader();
@@ -1454,7 +1455,13 @@ function receiveEarlierMessages(message) {
 		currentSession.history = [...earlier, ...rest];
 		currentSession.earliestLoaded = !page.hasMore;
 		currentSession.historyTrimmed = page.hasMore || (!page.complete && !page.truncated);
-		if (Number.isInteger(currentSession.liveTurnStartHistoryIndex)) currentSession.liveTurnStartHistoryIndex += count;
+		if (Number.isInteger(currentSession.liveTurnStartHistoryIndex)) {
+			// The turn may have started before the oldest message that was here.
+			const end = currentSession.liveTurnStartHistoryIndex + count;
+			const start = openTurnStart(currentSession.history, end);
+			currentSession.liveTurnToolCount += countTools(currentSession.history.slice(start, end));
+			currentSession.liveTurnStartHistoryIndex = start;
+		}
 		historyRenderLimit += Math.max(0, count);
 	}
 	const previousHeight = messagesEl.scrollHeight;
@@ -2494,12 +2501,26 @@ function syncSelectedProjectContext() {
 	};
 }
 
+function countTools(messages) {
+	return messages.filter((message) => message.role === "toolResult").length;
+}
+
+/** The running turn can be older than what we saw of it: the page was opened later, or the agent paused to compact its context. */
+function findLiveTurn(session) {
+	const start = openTurnStart(session.history);
+	session.liveTurnStartHistoryIndex = start;
+	session.liveTurnToolCount = countTools(session.history.slice(start)) + session.activeTools.length;
+	session.liveTurnSeenToolIds = session.activeTools.map((tool) => tool.toolCallId);
+}
+
 function applySessionEvent(session, event) {
 	if (!event || typeof event !== "object") return;
 
 	switch (event.type) {
 		case "message":
 			if (event.message) session.history.push(event.message);
+			// The prompt arrives just after the agent starts; what came before it is another turn.
+			if (event.message?.role === "user" && session.busy && !session.liveTurnLastActivity) findLiveTurn(session);
 			if (event.message?.role === "assistant") {
 				session.streamingText = null;
 				session.streamingThinkingText = null;
@@ -2516,11 +2537,7 @@ function applySessionEvent(session, event) {
 		case "assistant_stream_start":
 			session.streamingText = "";
 			session.streamingThinkingText = "";
-			if (!Number.isInteger(session.liveTurnStartHistoryIndex) || session.liveTurnStartHistoryIndex < 0) {
-				session.liveTurnToolCount = 0;
-				session.liveTurnSeenToolIds = [];
-				session.liveTurnStartHistoryIndex = session.history.length;
-			}
+			if (!Number.isInteger(session.liveTurnStartHistoryIndex)) findLiveTurn(session);
 			session.liveTurnLastActivity = { text: "Thinking…", isError: false };
 			break;
 
@@ -2540,6 +2557,7 @@ function applySessionEvent(session, event) {
 
 		case "tool_start":
 			if (event.toolCallId) {
+				if (!Number.isInteger(session.liveTurnStartHistoryIndex)) findLiveTurn(session);
 				const liveTool = {
 					toolCallId: event.toolCallId,
 					toolName: event.toolName || "tool",
@@ -2594,7 +2612,9 @@ function applySessionEvent(session, event) {
 				|| session.activeTools.length
 			);
 			session.busy = !!event.busy;
-			if (!session.busy) {
+			if (session.busy) {
+				if (!Number.isInteger(session.liveTurnStartHistoryIndex)) findLiveTurn(session);
+			} else {
 				if (session.abortRequested && hadLiveContent) {
 					session.history.push({
 						role: "system",

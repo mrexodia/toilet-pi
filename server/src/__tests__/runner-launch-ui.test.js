@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { JSDOM } from 'jsdom'
+import { openTurnStart } from '../../public/history-grouping.js'
 
 const html = readFileSync(new URL('../../public/index.html', import.meta.url), 'utf8')
 const source = readFileSync(new URL('../../public/app.js', import.meta.url), 'utf8')
@@ -11,6 +12,7 @@ function fixture() {
   w.matchMedia = () => ({ matches: false, addEventListener() {} })
   w.requestAnimationFrame = () => 1
   w.createModelPicker = () => ({ receive() {}, sync() {} })
+  w.openTurnStart = openTurnStart
   w.groupCollapsedHistory = () => []
   w.renderMarkdown = text => text
   w.__sent = []
