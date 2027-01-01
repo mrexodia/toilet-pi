@@ -89,8 +89,10 @@ export class ChatUi {
     this.done = new Promise((resolve) => { this.quit = resolve; });
     this.#editor = new Editor(this.#tui, editorTheme);
     this.#editor.onSubmit = (text) => this.#submit(text);
-    // Deleting the whole line leaves its completions open.
-    this.#editor.onChange = (text) => { if (!text && this.#editor.isShowingAutocomplete()) queueMicrotask(() => this.#editor.setText("")); };
+    // Deleting the whole line leaves its completions open. The editor has already been drawn by then.
+    this.#editor.onChange = (text) => {
+      if (!text && this.#editor.isShowingAutocomplete()) queueMicrotask(() => { this.#editor.setText(""); this.#tui.requestRender(); });
+    };
     this.#queued = new Lines((width) => this.#drawQueue(width));
     this.#footer = new Lines((width) => this.#drawFooter(width));
     this.#tui.addChild(this.#transcript);

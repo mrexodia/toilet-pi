@@ -69,6 +69,19 @@ test("typing a message shows it with its answer", async (t) => {
   assert.equal(terminal.title, "Chat: echo · fake");
 });
 
+test("deleting the slash takes the command list off the screen", async (t) => {
+  const { terminal, type, sees, clear } = await fixture(t);
+  await sees("ALPHA · LOW");
+  type("/");
+  await sees("Choose the model");
+  clear();
+  // Keys arrive as events of their own, where the redraw comes before microtasks. Wait out the redraw of the "/".
+  setTimeout(() => terminal.input("\x7f"), 150);
+  // The line below the list is only drawn again when it moves up.
+  await sees("ALPHA · LOW");
+  assert.ok(!plain(terminal.output).includes("Choose the model"));
+});
+
 test("a permission prompt ignores the sentence it interrupts", async (t) => {
   const { session, terminal, type, sees, clear } = await fixture(t);
   type("half a sen");
