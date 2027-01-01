@@ -64,6 +64,7 @@ file, reloads, sees any error, and has the tool from its next step. A reload rew
 npm run optchat -- --home ~/optchat                      # a local chat: each line you type is a turn
 npm run optchat -- --home ~/optchat say "..."            # one turn
 npm run optchat -- --home ~/optchat serve               # a session on the Toilet-Pi hub, until stopped
+npm run optchat -- --home ~/optchat openai              # an OpenAI-compatible endpoint, for Open WebUI
 npm run optchat -- --home ~/optchat status | view | zoom ID [N [AT]] | page [FILE] | compact | note "..."
 npm run optchat -- --home ~/optchat viz                 # watch the memory being built, and see each request
 ```
@@ -107,6 +108,63 @@ Inactive discovery/history/resume still require the optional supervisor. Scoped 
 
 Run `serve` as a service (systemd, launchd, Task Scheduler) so it is always up. One process owns a home directory at a
 time; `status`, `view`, `zoom` and `page` only read the store and can run beside it.
+
+### Open WebUI (or any OpenAI client)
+
+```bash
+OPTCHAT_OPENAI_KEY=... npm run optchat -- --home ~/helper openai [--port 8080] [--host 0.0.0.0]
+```
+
+serves `GET /v1/models` and `POST /v1/chat/completions`, streamed or not, instead of joining the hub. Every chat
+in the client is the same agent with the same memory: only the newest user message of a request becomes a turn,
+and the history the client resends is ignored (editing or regenerating an old message does not rewind anything).
+A message sent while a turn runs steers it, and that request answers at once with a short note. Closing the
+stream (Open WebUI's Stop button) aborts the turn.
+
+While a turn runs, the stream carries:
+
+- the answer as `delta.content`;
+- thinking, and one line per tool call and its result, as `delta.reasoning_content`, which Open WebUI shows as a
+  collapsible "Thought" block;
+- a status line ("Running bash: wrangler deploy", "Organizing my memory…") as a top-level
+  `event: {type: "status"}`, which Open WebUI shows under the message; other clients ignore it;
+- `: ping` comments every 15 seconds, so long tool calls do not look idle.
+
+Tool calls are never sent as `tool_calls`, because Open WebUI would try to run them itself.
+
+Pictures in a message (`image_url` parts with `data:` URLs) are saved under `inbox/<date>/` in the home, and the
+message tells the agent each file's path, so it can use the picture like any other file. If the turns' model takes
+pictures, they are also attached to the turn, so the model sees them. Picture links (`https://...`) are passed
+on as links. For documents, Open WebUI's own handling applies: it extracts the text and adds the relevant parts to
+the message.
+
+- The default host is `127.0.0.1`. Any other host needs `OPTCHAT_OPENAI_KEY` as a bearer key. The key is read
+  from the process environment only, never from the home's `.env`, which the agent's own shell can read.
+- The hub tools (`agents`, `agent_send`, ...) are off for this command unless `optchat.json` has
+  `"hubTools": true`. The listed model id is `optchat`, or `"openaiModel"` in `optchat.json`.
+- Open WebUI sends its background prompts (titles, tags, follow-ups) to the chat's model unless a **Task Model**
+  is set (Admin → Settings → Interface, or `TASK_MODEL_EXTERNAL`). Set one to a cheap direct model. As a safety
+  net, prompts starting `### Task:` are answered by the compactions' model, without memory or tools, and never
+  become turns.
+- In Open WebUI, add the endpoint under Admin → Connections → OpenAI (`http://<host>:8080/v1` and the key).
+  Optionally wrap it under Workspace → Models with a friendly name and hide the raw entry.
+
+`deploy/` sets this up in a container of its own, such as a Proxmox LXC running Debian or Ubuntu. Run
+`bash deploy/install.sh` there as root. It installs Node 22, git, jq and wrangler, and clones the repository to
+`/opt/toilet-pi`, with optchat's own `pi` linked as `/usr/local/bin/pi`. It creates the home `/root/helper`
+from `examples/helper-home/` and writes `/etc/optchat/openai.env` with a random `OPTCHAT_OPENAI_KEY`. It then
+installs the `optchat-openai` systemd service, which listens on port 8080. The agent's models are pi's: log in
+with `pi` and `/login` (DeepSeek, Z.ai, ...). For a browser login on a headless container, open the link elsewhere
+and paste the final redirect URL back into pi. Then run `setup` to pick the models. Run the
+script again to update. The agent runs
+as root on purpose: the container is its machine, and it installs what it needs. Because of that, it can read the
+env file, so the container is the security boundary, not the key. The key is only removed from the agent's
+process environment so that it does not show up in the shell by accident.
+
+`examples/helper-home/` is a starting home for a personal assistant to someone who is not technical. It talks
+without jargon, makes technical choices itself, and saves keys the user pastes into `.env`. It also adds its own
+skills and tools as new needs come up. It starts with two skills: `websites` (live sites on Cloudflare Workers
+with wrangler) and `openrouter` (AI features in those sites). Nothing in it needs filling in.
 
 ### Connection recovery
 
@@ -182,6 +240,7 @@ For how Optchat fits into the broader Toilet-Pi hub and runner architecture, see
   hashes and short-lived scheduling hints are kept.
 - `src/runner.ts`: the Toilet-Pi runner protocol, with the hub's input ids as durable request ids.
 - `src/orchestrate.ts`: the hub tools and the reporter task.
+- `src/openai.ts`: the OpenAI-compatible endpoint: the request parsing, the event-to-chunk mapping, the server.
 - `src/host.ts`: pi's model runtime and settings, the Harness over SQLite, the coding tools.
 - `src/requests.ts`: the request log: each call's context, wire payload and response, deduplicated and bounded.
 - `src/viz/`: the visualizer: `store.ts` replays the chat document's revisions into frames, read-only, beside the
@@ -196,7 +255,9 @@ What differs from the document, knowingly:
   auth) uses ordinary stable text blocks and automatic caching instead. Codex, Azure, Completions and other protocols
   are unchanged. `cacheRetention: "none"` bypasses the adapter and coordinator.
 - The compactions' model does not have to be the turns' model, so a compaction may not share the turns' cache entry.
-- Images and `zoom("Name")` into a subagent's log are absent; other agents are hub sessions reached through tools.
+- Pictures arrive only through the `openai` endpoint. They are saved as files under `inbox/`, and the model sees
+  them during the turn they were sent in, if it takes pictures. The memory keeps only their paths: `zoom` shows no
+  images. `zoom("Name")` into a subagent's log is absent; other agents are hub sessions reached through tools.
 
 Compaction requests are text-only: they retain the system instructions and memory context but expose no callable tools.
 The user-facing agent keeps all its tools. The 512-byte target, five attempts, shortest-answer fallback, tree and zoom

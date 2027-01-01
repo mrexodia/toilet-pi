@@ -12,6 +12,8 @@
  *   node main.ts [options] page [FILE]      write the whole memory as one HTML page (default: .optchat/memory.html)
  *   node main.ts [options] viz [--port N]   a local web page: watch the memory grow, see each request's context
  *   node main.ts [options] serve            run as a session on the Toilet-Pi hub, until stopped
+ *   node main.ts [options] openai [--port N] [--host ADDR]
+ *                                           serve an OpenAI-compatible endpoint (Open WebUI), until stopped
  *   node main.ts [options] setup            choose the name, the models and the hub, saved in the home's optchat.json
  *
  * Options, and the environment variables behind them:
@@ -30,7 +32,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type AgentEvent, type EntryRecord, watchEvents } from "@earendil-works/pi-durable";
+import { type AgentEvent, watchEvents } from "@earendil-works/pi-durable";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
@@ -46,8 +48,9 @@ import { renderPage } from "./src/page.ts";
 import { isLoopbackHost, startViz } from "./src/viz/server.ts";
 import { StreamedMessage } from "./src/stream.ts";
 import { Runner } from "./src/runner.ts";
+import { isLoopback, startOpenAI } from "./src/openai.ts";
 import type { ChatState } from "./src/optchat/index.ts";
-import { contentText } from "./src/optchat/memory.ts";
+import { resultHead } from "./src/events.ts";
 
 const context = BACKGROUND_CONTEXT;
 const DIM = "\x1b[2m";
@@ -68,6 +71,10 @@ function usage(): string {
                                           a local web page, read-only beside a running agent: watch the memory
                                           being built, see what each model request held, open any request whole
   node main.ts [options] serve            run as a session on the Toilet-Pi hub, until stopped
+  node main.ts [options] openai [--port N] [--host ADDR]
+                                          serve /v1/chat/completions for Open WebUI or any OpenAI client, until
+                                          stopped; default 127.0.0.1:8080 (OPTCHAT_OPENAI_PORT, OPTCHAT_OPENAI_HOST);
+                                          another host needs a key in OPTCHAT_OPENAI_KEY; no hub tools by default
   node main.ts [options] setup            choose the name, the models and the hub; saved in the home's optchat.json
 
 Options (environment variable); each overrides the home's optchat.json for one run:
@@ -156,14 +163,6 @@ class Printer {
 	dim(text: string): void {
 		this.line(this.tty ? `${DIM}${text}${OFF}` : text);
 	}
-}
-
-function resultHead(entry: EntryRecord | undefined): string {
-	const message = entry?.model?.[0];
-	if (message === undefined || message.role !== "toolResult") return "";
-	const text = contentText(message.content);
-	const head = text.trim().split("\n")[0]!.slice(0, 200);
-	return head + (text.length > head.length ? `… (${text.length} characters)` : "");
 }
 
 function statusLine(chat: ChatState, bytes: number): string {
@@ -384,6 +383,46 @@ async function viz(options: Options, args: string[]): Promise<number> {
 	return 0;
 }
 
+/** An OpenAI-compatible endpoint over the agent, for Open WebUI: one memory for every chat. */
+async function openai(options: Options, args: string[]): Promise<number> {
+	let port = Number(process.env.OPTCHAT_OPENAI_PORT || 8080);
+	let host = process.env.OPTCHAT_OPENAI_HOST || "127.0.0.1";
+	for (let k = 0; k < args.length; k++) {
+		const arg = args[k]!;
+		const value = args[k + 1];
+		if (arg === "--port" && value !== undefined) {
+			port = Number(value);
+			k++;
+		} else if (arg === "--host" && value !== undefined && value.trim() !== "") {
+			host = value;
+			k++;
+		} else throw new Error(`openai: unknown option ${arg} (--port N, --host ADDR)`);
+	}
+	if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("openai: --port takes a port number");
+	// The key comes from the process's environment only, not from the home's .env, which the agent's shell reads.
+	const key = process.env.OPTCHAT_OPENAI_KEY || undefined;
+	// Keep the key out of the agent's shell and of anything it prints.
+	delete process.env.OPTCHAT_OPENAI_KEY;
+	if (key === undefined && !isLoopback(host)) throw new Error(`openai: listening on ${host} needs a key: set OPTCHAT_OPENAI_KEY`);
+	const out = new Printer();
+	const agent = await openAgent({ ...options, hubTools: false, onReport: (error) => out.dim(`(${error instanceof Error ? error.message : String(error)})`) });
+	try {
+		const stop = await follow(agent, out, () => {});
+		const server = await startOpenAI({ agent, host, port, key, model: agent.config.openaiModel, log: (text) => out.dim(text) });
+		out.dim(`OpenAI endpoint for ${agent.home}\n  ${server.url}${key ? " (bearer key required)" : " (no key: loopback only)"}`);
+		await new Promise<void>((resolve) => {
+			process.once("SIGINT", () => resolve());
+			process.once("SIGTERM", () => resolve());
+		});
+		out.dim("stopping");
+		await server.close();
+		await stop();
+		return 0;
+	} finally {
+		await agent.close();
+	}
+}
+
 /** An interactive setup: the name, the models and their thinking levels, the hub, saved in optchat.json. */
 async function setup(options: Options): Promise<number> {
 	const home = resolve(options.home);
@@ -526,6 +565,7 @@ async function main(): Promise<number> {
 	if (options.compactorThinking !== undefined) parseThinkingLevel(options.compactorThinking, "--compactor-thinking");
 	if (command === "setup") return setup(options);
 	if (command === "viz") return viz(options, rest.slice(1));
+	if (command === "openai") return openai(options, rest.slice(1));
 	const readonly = command === "status" || command === "view" || command === "zoom" || command === "page";
 	const agent = await openAgent({ ...options, readonly, onReport: (error) => console.error(`${DIM}(${error instanceof Error ? error.message : String(error)})${OFF}`) });
 	try {

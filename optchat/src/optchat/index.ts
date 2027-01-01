@@ -5,6 +5,7 @@
  */
 
 import type { Context } from "@earendil-works/chord";
+import type { ImageContent } from "@earendil-works/pi-ai";
 import { BACKGROUND_CONTEXT, withCancel } from "@earendil-works/chord/context";
 import {
 	type Conversation,
@@ -20,6 +21,11 @@ import { ChatDoc, type ChatState, initialChat, MessageDoc, type ModelChoice, Nod
 import { optchatExtension, renderParts, stateLine } from "./extension.ts";
 import { headOf, idle, NOTE_KIND, pageText } from "./memory.ts";
 import { clipPage, flat, halves, key, type Part, ref, roots, WAIT } from "./tree.ts";
+
+/** A message's content: its text, then any pictures, which the model sees during this run only. */
+function withImages(text: string, images: readonly ImageContent[] | undefined) {
+	return images === undefined || images.length === 0 ? text : [{ type: "text" as const, text }, ...images];
+}
 
 export { ChatDoc, MessageDoc, NodeDoc, type ChatState, type ModelChoice } from "./docs.ts";
 export { optchatExtension } from "./extension.ts";
@@ -212,7 +218,7 @@ export class Optchat {
 	 */
 	async turn(
 		text: string,
-		options: { readonly onWait?: (chat: ChatState) => void; readonly requestId?: string } = {},
+		options: { readonly onWait?: (chat: ChatState) => void; readonly requestId?: string; readonly images?: readonly ImageContent[] } = {},
 	): Promise<Submission> {
 		const prev = this.#turnLock;
 		let release!: () => void;
@@ -233,7 +239,7 @@ export class Optchat {
 			}, this.#context);
 			await this.root.reset(undefined, this.#context);
 			return await this.root.submit(
-				{ type: "input", content: text, whenBusy: "steer", ...(options.requestId === undefined ? {} : { requestId: options.requestId }) },
+				{ type: "input", content: withImages(text, options.images), whenBusy: "steer", ...(options.requestId === undefined ? {} : { requestId: options.requestId }) },
 				this.#context,
 			);
 		} finally {
@@ -242,9 +248,9 @@ export class Optchat {
 	}
 
 	/** A message for a running turn: it reaches the model between tool calls. */
-	async steer(text: string, requestId?: string): Promise<Submission> {
+	async steer(text: string, requestId?: string, images?: readonly ImageContent[]): Promise<Submission> {
 		return this.root.submit(
-			{ type: "input", content: text, whenBusy: "steer", ...(requestId === undefined ? {} : { requestId }) },
+			{ type: "input", content: withImages(text, images), whenBusy: "steer", ...(requestId === undefined ? {} : { requestId }) },
 			this.#context,
 		);
 	}

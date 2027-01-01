@@ -51,6 +51,8 @@ export type AgentOptions = {
 	readonly onReport?: (error: unknown) => void;
 	/** Only read: no indexing, no compactions, no task scheduling. For status and view beside a running agent. */
 	readonly readonly?: boolean;
+	/** Whether to offer the hub tools when optchat.json does not say; default true. */
+	readonly hubTools?: boolean;
 };
 
 export type Agent = {
@@ -339,7 +341,7 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
 	registry.install(CodingTools);
 	registry.install(OutputLimits);
 	Optchat.install(registry, { home });
-	registry.install(agentsExtension({ home, childRuntime: config.childRuntime }));
+	if (config.hubTools ?? options.hubTools ?? true) registry.install(agentsExtension({ home, childRuntime: config.childRuntime }));
 	// The home's own additions come last: the skills section, then the extensions. They reload in place.
 	registry.install(selfExtension(additions));
 	const initial = await additions.reload();

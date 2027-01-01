@@ -1,0 +1,22 @@
+# Optchat's OpenAI-compatible endpoint, as a service. Installed by install.sh to /etc/systemd/system/.
+[Unit]
+Description=Optchat OpenAI-compatible endpoint
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# OPTCHAT_OPENAI_KEY, and optionally OPTCHAT_OPENAI_PORT. The model provider is pi's login (/root/.pi/agent).
+EnvironmentFile=/etc/optchat/openai.env
+Environment=OPTCHAT_HOME=/root/helper
+Environment=OPTCHAT_OPENAI_HOST=0.0.0.0
+Environment=TOILET_PI_DISABLE_LAUNCH=1
+WorkingDirectory=/root/helper
+ExecStart=/usr/bin/node /opt/toilet-pi/optchat/main.ts openai
+Restart=always
+RestartSec=5
+# The agent runs as root on purpose: the container is its own machine, where it may install packages.
+User=root
+
+[Install]
+WantedBy=multi-user.target

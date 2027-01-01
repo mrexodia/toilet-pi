@@ -37,6 +37,10 @@ export type AgentConfig = {
 	recordRequests?: boolean;
 	/** The request log's size limit in megabytes; the oldest requests go first. 256 when absent. */
 	requestLogMB?: number;
+	/** Offer the tools that drive other hub sessions (agents, agent_send, ...); on when absent, off for `openai`. */
+	hubTools?: boolean;
+	/** The model id the `openai` endpoint lists and answers as; "optchat" when absent. */
+	openaiModel?: string;
 };
 
 export const CONFIG_FILE = "optchat.json";
@@ -84,7 +88,7 @@ export async function readConfig(home: string): Promise<AgentConfig> {
 	}
 	const record = parsed as Record<string, unknown>;
 	const config: AgentConfig = {};
-	for (const key of ["name", "model", "compactor"] as const) {
+	for (const key of ["name", "model", "compactor", "openaiModel"] as const) {
 		const value = record[key];
 		if (typeof value === "string" && value.trim() !== "") config[key] = value.trim();
 	}
@@ -94,6 +98,7 @@ export async function readConfig(home: string): Promise<AgentConfig> {
 	}
 	if (record.childRuntime !== undefined) config.childRuntime = parseChildRuntime(record.childRuntime);
 	if (typeof record.recordRequests === "boolean") config.recordRequests = record.recordRequests;
+	if (typeof record.hubTools === "boolean") config.hubTools = record.hubTools;
 	if (typeof record.requestLogMB === "number" && Number.isFinite(record.requestLogMB) && record.requestLogMB > 0) {
 		config.requestLogMB = record.requestLogMB;
 	}
