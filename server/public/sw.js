@@ -1,8 +1,9 @@
-const CACHE_NAME = 'toilet-pi-v18';
+const CACHE_NAME = 'toilet-pi-v19';
 const APP_ASSETS = [
   './',
   './index.html',
   './app.js',
+  './ask-form.js',
   './history-grouping.js',
   './model-picker.js',
   './markdown.js',

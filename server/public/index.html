@@ -363,7 +363,24 @@
 		#messages-content, #working-placeholder-row { width: 100%; max-width: var(--column); margin: 0 auto; }
 
 		#messages-content, .messages-history, .messages-live { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
-		.messages-history:empty, .messages-live:empty { display: none; }
+		.messages-history:empty, .messages-live:empty, #messages-ask:empty { display: none; }
+
+		.ask-form { padding: 16px 18px; border-radius: 16px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--border-strong); overflow-wrap: anywhere; }
+		.ask-title { margin-bottom: 10px; font-size: 12px; color: var(--accent); }
+		.ask-form fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+		.ask-body fieldset { margin: 1.1em 0; }
+		.ask-body > fieldset:last-child { margin-bottom: 0; }
+		.ask-body legend { padding: 0; margin-bottom: 6px; font-weight: 600; color: var(--text-strong); }
+		.ask-body label { display: block; margin: 0.6em 0; }
+		.ask-body .ask-option { position: relative; margin: 2px 0; padding: 8px 10px 8px 36px; border-radius: 10px; cursor: pointer; }
+		.ask-body .ask-option:hover, .ask-body .ask-option:has(:checked) { background: var(--raised); }
+		.ask-option > :is([type="checkbox"], [type="radio"]) { position: absolute; left: 10px; top: 11px; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+		.ask-body :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"]), select, textarea) {
+			display: block; width: 100%; margin-top: 4px; padding: 8px 10px; border: 1px solid var(--border-strong); border-radius: 9px; background: var(--bg);
+		}
+		.ask-body .ask-option > .ask-other { margin-top: 0; }
+		.ask-body .ask-option:has(.ask-other) > :first-child { top: 19px; }
+		.ask-footer { display: flex; align-items: center; justify-content: flex-end; gap: 14px; margin-top: 14px; font-size: 12px; color: var(--muted); }
 		#messages-content:has(> .messages-empty:not([hidden])) { flex: 1 0 auto; align-items: center; justify-content: center; }
 		.messages-empty { max-width: 380px; text-align: center; color: var(--muted); }
 
@@ -904,6 +921,7 @@
 					<div id="messages-content">
 						<div id="messages-history" class="messages-history"></div>
 						<div id="messages-live" class="messages-live"></div>
+						<div id="messages-ask"></div>
 						<div id="messages-empty-state" class="messages-empty">Waiting for a server connection…</div>
 						<button id="empty-action-btn" type="button" hidden>Sign in</button>
 					</div>

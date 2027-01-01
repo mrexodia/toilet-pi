@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { JSDOM } from 'jsdom'
+import { createAskForm } from '../../public/ask-form.js'
 import { groupCollapsedHistory, openTurnStart } from '../../public/history-grouping.js'
 
 const html = readFileSync(new URL('../../public/index.html', import.meta.url), 'utf8')
@@ -14,6 +15,8 @@ function createUiFixture() {
   w.createModelPicker = () => ({ receive() {}, sync() {} })
   w.groupCollapsedHistory = (h) => h.map((message) => ({ type: 'message', message }))
   w.openTurnStart = openTurnStart
+  w.createAskForm = (content, onAnswer) => { globalThis.document = w.document; return createAskForm(content, onAnswer) }
+  w.sanitizeForm = (html) => w.document.createRange().createContextualFragment(html)
   w.renderMarkdown = (text) => text
   w.__sent = []
   w.__fetchCalls = []
@@ -113,6 +116,58 @@ describe('the folded running turn', () => {
       w.__test.handleMessage({ type: 'control_response', requestId, success: true, data: { history: { hasMore: false, complete: true, messages: [{ ...user('go'), entryId: 'u' }, ...step(1)] } } })
       expect(rows()).toEqual(['go', '2 tools called'])
     } finally { close() }
+  })
+})
+
+describe('the question an OMP agent has open', () => {
+  const ask = { toolCallId: 'q1', toolName: 'ask', args: { html: '<fieldset><legend>Which?</legend><label><input type="radio" name="w" value="a"> First</label><label><input type="radio" name="w" value="b"> Second</label></fieldset>' } }
+  const fixture = () => {
+    const { dom, w } = createUiFixture()
+    w.__test.setup([{ hostId: 'h1', connected: true, sessions: [{ sessionGuid: 's1', cwd: '/r', owner: 'interactive' }] }])
+    const snapshot = (sessionGuid, activeTools) => w.__test.handleMessage({ type: 'session_snapshot', session: { sessionGuid, owner: 'interactive', busy: true, history: [], activeTools } })
+    return { dom, w, snapshot, event: event => { w.__test.handleMessage({ type: 'session_event', sessionGuid: 's1', event }); w.__test.renderSession() }, form: () => w.document.querySelector('.ask-form') }
+  }
+
+  for (const folded of [false, true]) {
+    it(`can be answered, and keeps what was filled in, ${folded ? 'folded' : 'unfolded'}`, () => {
+      const { dom, w, snapshot, event, form } = fixture()
+      try {
+        w.__test.setCollapseLiveTurnDetails(folded)
+        snapshot('s1', [ask])
+        const shown = form()
+        const second = shown.querySelectorAll('[type=radio]')[1]
+        second.checked = true
+        event({ type: 'tool_start', toolCallId: 'other', toolName: 'read', args: {} })
+        // Also after a reconnect.
+        snapshot('s1', [ask])
+        expect(form()).toBe(shown)
+        expect(second.checked).toBe(true)
+        shown.dispatchEvent(new w.Event('submit', { cancelable: true }))
+        shown.dispatchEvent(new w.Event('submit', { cancelable: true }))
+        const sent = w.__sent.filter(m => m.type === 'input')
+        expect(sent).toMatchObject([{ sessionGuid: 's1', text: 'Answer to your question:\n\nWhich?\n→ Second' }])
+        expect(shown.textContent).toContain('Sent')
+        event({ type: 'tool_end', toolCallId: 'q1', toolName: 'ask', isError: true })
+        event({ type: 'message', message: { role: 'toolResult', toolName: 'ask', toolCallId: 'q1', text: 'Ask interrupted by message', isError: true } })
+        event({ type: 'message', message: { role: 'user', text: sent[0].text } })
+        expect(form()).toBeNull()
+        expect(w.document.querySelector('#messages-history').textContent).not.toMatch(/failed|error/i)
+      } finally { dom.window.close() }
+    })
+  }
+
+  it('can be sent again later when there is no connection, and other tools of that name stay tools', () => {
+    const { dom, w, snapshot, form } = fixture()
+    try {
+      w.__test.setup([{ hostId: 'h1', connected: true, sessions: [{ sessionGuid: 's1', cwd: '/r', owner: 'interactive' }] }], false)
+      snapshot('s1', [ask])
+      form().dispatchEvent(new w.Event('submit', { cancelable: true }))
+      expect(form().textContent).toContain('Send answer')
+      expect(w.__sent.filter(m => m.type === 'input')).toEqual([])
+      snapshot('s1', [{ ...ask, toolCallId: 'q2', args: { question: 'Hm?' } }])
+      expect(form()).toBeNull()
+      expect(w.document.querySelector('#messages-live .tool-header').textContent).toBe('ask')
+    } finally { dom.window.close() }
   })
 })
 

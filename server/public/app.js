@@ -1,5 +1,6 @@
+import { createAskForm } from "./ask-form.js";
 import { groupCollapsedHistory, openTurnStart } from "./history-grouping.js";
-import { quoteSources, renderMarkdown } from "./markdown.js";
+import { quoteSources, renderMarkdown, sanitizeForm } from "./markdown.js";
 import { createModelPicker } from "./model-picker.js";
 
 const MOBILE_MEDIA = window.matchMedia("(max-width: 900px)");
@@ -56,6 +57,8 @@ let historyRenderLimit = HISTORY_RENDER_CHUNK;
 let earlierRequest = null;
 /** Sessions whose subagents are listed. */
 const openSubagentLists = new Set();
+/** Questions by session and tool call, with what was filled in. */
+const askForms = new Map();
 let collapseLiveTurnDetails = loadStoredBoolean("toilet-pi-collapse-live-turn-details", false);
 
 const bodyEl = document.body;
@@ -99,6 +102,7 @@ const messagesContentEl = document.getElementById("messages-content");
 let messagesHistoryEl = document.getElementById("messages-history");
 let messagesLiveEl = document.getElementById("messages-live");
 let messagesEmptyStateEl = document.getElementById("messages-empty-state");
+const messagesAskEl = document.getElementById("messages-ask");
 const workingPlaceholderRowEl = document.getElementById("working-placeholder-row");
 const workingPlaceholderLabelEl = document.getElementById("working-placeholder-label");
 const workingPlaceholderMetaEl = document.getElementById("working-placeholder-meta");
@@ -1330,6 +1334,7 @@ function renderSession({ forceScroll = false, forceHistory = false } = {}) {
 	if (!currentSessionGuid) {
 		messagesHistoryEl.replaceChildren();
 		messagesLiveEl.replaceChildren();
+		messagesAskEl.replaceChildren();
 		lastHistoryRenderKey = null;
 		messagesEmptyStateEl.hidden = false;
 		workingPlaceholderRowEl.hidden = true;
@@ -1377,12 +1382,13 @@ function renderSession({ forceScroll = false, forceHistory = false } = {}) {
 		lastHistoryRenderKey = nextHistoryKey;
 	}
 
+	const askTool = renderAskForm();
 	const liveFragments = [];
 	if (showCollapsedLiveTurnBubble) {
 		liveFragments.push(renderCollapsedLiveTurnBubble());
 	} else {
 		for (const tool of currentSession.activeTools) {
-			liveFragments.push(renderActiveTool(tool));
+			if (tool !== askTool) liveFragments.push(renderActiveTool(tool));
 		}
 		if (currentSession.streamingText || currentSession.streamingThinkingText) {
 			liveFragments.push(renderAssistantStream(currentSession.streamingText, currentSession.streamingThinkingText));
@@ -1403,7 +1409,7 @@ function renderSession({ forceScroll = false, forceHistory = false } = {}) {
 	updateWorkingPlaceholder(summary, showWorkingPlaceholder);
 	workingPlaceholderRowEl.hidden = !showWorkingPlaceholder;
 
-	const isEmpty = messagesHistoryEl.childElementCount === 0 && messagesLiveEl.childElementCount === 0;
+	const isEmpty = messagesHistoryEl.childElementCount === 0 && messagesLiveEl.childElementCount === 0 && !askTool;
 	messagesEmptyStateEl.textContent = "No messages in this session yet. Send a message to start working.";
 	messagesEmptyStateEl.hidden = !isEmpty;
 	emptyActionBtnEl.hidden = true;
@@ -1415,6 +1421,22 @@ function renderSession({ forceScroll = false, forceHistory = false } = {}) {
 			scrollMessagesToBottom();
 		}
 	});
+}
+
+/** Shows the question that is open, apart from what is drawn again with every event: people are filling it in. */
+function renderAskForm() {
+	const tool = currentSession.activeTools.find((each) => each.toolName === "ask" && typeof each.args?.html === "string");
+	let form = null;
+	if (tool) {
+		const key = `${currentSessionGuid}:${tool.toolCallId}`;
+		if (!askForms.has(key)) {
+			askForms.set(key, createAskForm(sanitizeForm(tool.args.html), sendMessage));
+			if (askForms.size > 20) askForms.delete(askForms.keys().next().value);
+		}
+		form = askForms.get(key);
+	}
+	if (messagesAskEl.firstElementChild !== form) messagesAskEl.replaceChildren(...(form ? [form] : []));
+	return form ? tool : null;
 }
 
 function updateEmptyState() {
@@ -1583,7 +1605,7 @@ function renderCollapsedHistoryTurnSummary(messages) {
 		? messages.filter((message) => message?.role === "toolResult")
 		: [];
 	const count = toolMessages.length;
-	const errorCount = toolMessages.filter((message) => !!message?.isError).length;
+	const errorCount = toolMessages.filter(isFailedTool).length;
 	const detail = getCollapsedHistoryTurnDetail(messages);
 	const row = document.createElement("div");
 	row.className = "message-row tool";
@@ -1612,7 +1634,7 @@ function getCollapsedHistoryTurnDetail(messages) {
 		}
 		if (message?.role === "toolResult") {
 			const label = formatToolHeader(message);
-			if (message?.isError) return `${label} • error`;
+			if (isFailedTool(message)) return `${label} • error`;
 			return label;
 		}
 	}
@@ -1849,12 +1871,17 @@ function buildUsageTitle(session, summary) {
 	return parts.join(" • ");
 }
 
+/** OMP reports a question that was answered with a message as an error. */
+function isFailedTool(message) {
+	return !!message?.isError && !(message.toolName === "ask" && String(message.text || "").startsWith("Ask interrupted by message"));
+}
+
 function renderToolMessage(message) {
 	// Extension names can collide with built-in tools that have special output formatting.
 	const tool = message.isNotification ? { ...message, toolName: `Extension: ${message.toolName}` } : message;
 	return buildToolElement(tool, {
 		timestamp: message?.timestamp || null,
-		isError: !!message?.isError,
+		isError: isFailedTool(message),
 		isActive: false,
 	});
 }
@@ -3041,12 +3068,13 @@ if (killSessionBtnEl) {
 	};
 }
 
-sendBtnEl.onclick = () => {
-	const text = messageInputEl.value.trim();
-	if (!text || !currentSessionGuid) return;
+function sendMessage(text) {
+	if (!text || !currentSessionGuid) return false;
 	closeHeaderMenu();
-	// Not connected: leave the text in the box, where it is saved as a draft.
-	if (ws?.readyState !== WebSocket.OPEN) return;
+	if (ws?.readyState !== WebSocket.OPEN) {
+		showNotice("Not connected yet. Try again in a moment.", "error");
+		return false;
+	}
 	transmit({ inputId: createId(), sessionGuid: currentSessionGuid, text });
 	refreshOutboxUi();
 	stickToBottom = true;
@@ -3054,6 +3082,12 @@ sendBtnEl.onclick = () => {
 	if (!(currentSession.owner || findSessionSummary(currentSessionGuid)?.owner)) {
 		showNotice("Starting background runner and delivering your message…", "info");
 	}
+	return true;
+}
+
+sendBtnEl.onclick = () => {
+	// If it cannot be sent, the text stays in the box, where it is saved as a draft.
+	if (!sendMessage(messageInputEl.value.trim())) return;
 	messageInputEl.value = "";
 	saveDraft();
 	updateComposerHeight();
