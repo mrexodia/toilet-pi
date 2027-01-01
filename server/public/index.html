@@ -308,9 +308,18 @@
 		.row-state { flex: 0 0 auto; }
 		.row-state.busy { color: var(--accent); }
 
+		.subagents-toggle { width: 100%; padding: 5px 10px 5px 22px; border-radius: 10px; background: none; text-align: left; }
+		.subagents-toggle:hover { background: rgba(255, 255, 255, 0.04); }
+		.subagents-toggle .row-line > :first-child::before { content: "›"; display: inline-block; width: 12px; transition: transform 0.12s ease; }
+		.subagents-toggle[aria-expanded="true"] .row-line > :first-child::before { transform: rotate(90deg) translateY(3px); }
+		.list-item.subagent { padding: 6px 10px 6px 34px; }
+		.list-item.subagent .row-title { font-size: 13px; }
+		.project-card .subagents-toggle { padding-left: 34px; }
+
 		.project-card { padding-bottom: 10px; }
 		.project-select .row-title { font-weight: 600; }
 		.project-card .list-item { padding-left: 22px; }
+		.project-card .list-item.subagent { padding-left: 46px; }
 		.project-card .row-title { font-size: 13.5px; }
 
 		.sidebar-footer {

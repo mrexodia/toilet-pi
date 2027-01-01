@@ -35,8 +35,10 @@ function createUiFixture() {
       },
       handleMessage,
       flattenSessions,
+      groupSubagents,
       buildProjects,
       renderSession,
+      renderBrowserList,
       openConfirmModal,
       openInstallationModal,
       createNewBackgroundSession,
@@ -196,6 +198,57 @@ describe('frontend UI & PWA regressions', () => {
       const ids = sessions => sessions.map(s => s.sessionGuid)
       expect(ids(w.__test.flattenSessions())).toEqual(['new', 'old', 'empty'])
       expect(w.__test.buildProjects().map(p => ids(p.sessions))).toEqual([['new', 'empty'], ['old']])
+    } finally { dom.window.close() }
+  })
+
+  it('keeps subagents under the session that started them', () => {
+    const { dom, w } = createUiFixture()
+    try {
+      const at = (sessionGuid, sessionFile, lastMessageAt, fields) => ({ sessionGuid, sessionFile, lastMessageAt, cwd: 'C:\\repo', owner: 'interactive', ...fields })
+      const sessions = [
+        at('main', 'C:\\s\\--repo--\\1_main.jsonl', 5, { sessionName: 'Main work' }),
+        at('other', 'C:\\s\\--repo--\\2_other.jsonl', 8),
+        at('zed', 'c:/s/--repo--/1_main/Zed.jsonl', 9, { busy: true }),
+        at('amy', 'C:\\s\\--repo--\\1_main\\Amy.jsonl', 7, { cwd: 'C:\\worktree' }),
+        at('deep', 'C:\\s\\--repo--\\1_main\\Zed\\Zed.Deep.jsonl', 6),
+        at('done', 'C:\\s\\--repo--\\1_main\\Able.jsonl', 2, { owner: null }),
+        at('orphan', 'C:\\s\\--repo--\\0_gone\\Orphan.jsonl', 1),
+        at('nofile', null, 0),
+      ]
+      w.__test.setup([
+        { hostId: 'h1', connected: true, sessions },
+        // The same path on another machine is another session.
+        { hostId: 'h2', sessions: [at('elsewhere', 'C:\\s\\--repo--\\1_main\\Amy.jsonl', 0)] },
+      ])
+      const tree = () => w.__test.groupSubagents().map(s => [s.sessionGuid, ...s.subagents.map(a => a.sessionGuid)])
+      expect(tree()).toEqual([['main', 'amy', 'zed', 'deep', 'done'], ['other'], ['orphan'], ['elsewhere'], ['nofile']])
+      // Activity moves the session, not the subagents in it.
+      sessions[3].lastMessageAt = 20
+      expect(tree()[0]).toEqual(['main', 'amy', 'zed', 'deep', 'done'])
+      expect(w.__test.buildProjects().map(p => [p.cwd, p.sessions.length])).toEqual([['C:\\repo', 4], ['C:\\repo', 1]])
+
+      const list = w.document.querySelector('#browser-list')
+      const toggle = () => list.querySelector('.subagents-toggle')
+      const rows = () => [...list.querySelectorAll('.subagent .row-title')].map(el => el.textContent)
+      w.__test.renderBrowserList()
+      expect(toggle().textContent).toBe('4 subagents1 working')
+      expect(rows()).toEqual([])
+      toggle().click()
+      expect(rows()).toEqual(['Amy', 'Zed', 'Zed.Deep', 'Able'])
+      expect(toggle().getAttribute('aria-expanded')).toBe('true')
+      // They open like any other session, and the open one stays in the list.
+      list.querySelector('.subagent').click()
+      expect(w.__sent.at(-1)).toEqual({ type: 'attach', sessionGuid: 'amy' })
+      toggle().click()
+      expect(rows()).toEqual(['Amy'])
+      w.__test.handleMessage({ type: 'session_snapshot', session: { sessionGuid: 'amy', owner: 'interactive', cwd: 'C:\\worktree', history: [] } })
+      expect(w.document.querySelector('#session-title').textContent).toBe('Amy')
+      expect(w.document.querySelector('#session-subtitle').textContent).toContain('Subagent of Main work')
+      const input = w.document.querySelector('#message-input')
+      input.value = 'stop that'
+      input.dispatchEvent(new w.Event('input'))
+      w.document.querySelector('#send-btn').click()
+      expect(w.__sent.findLast(m => m.type === 'input')).toMatchObject({ sessionGuid: 'amy', text: 'stop that' })
     } finally { dom.window.close() }
   })
 

@@ -54,6 +54,8 @@ const HISTORY_RENDER_CHUNK = 200;
 let historyRenderLimit = HISTORY_RENDER_CHUNK;
 /** The one running request for messages the server no longer has. */
 let earlierRequest = null;
+/** Sessions whose subagents are listed. */
+const openSubagentLists = new Set();
 let collapseLiveTurnDetails = loadStoredBoolean("toilet-pi-collapse-live-turn-details", false);
 
 const bodyEl = document.body;
@@ -784,7 +786,7 @@ function updateSidebarSummary() {
 		return;
 	}
 	const connectedHosts = hosts.filter((host) => host.connected).length;
-	const sessionCount = flattenSessions().length;
+	const sessionCount = groupSubagents().length;
 	if (ws?.readyState === WebSocket.OPEN) {
 		const hostLabel = connectedHosts ? `${connectedHosts} host${connectedHosts === 1 ? "" : "s"} • ` : "";
 		sidebarSummaryEl.textContent = `${hostLabel}${sessionCount} session${sessionCount === 1 ? "" : "s"}`;
@@ -1032,9 +1034,43 @@ function flattenSessions() {
 	return list;
 }
 
+/** OMP keeps the sessions of subagents in a folder named after the file of the session that started them. */
+function sessionFolder(session) {
+	return session.sessionFile ? `${session.hostId}::${session.sessionFile.replace(/\\/g, "/").replace(/\.jsonl$/i, "").toLowerCase()}` : null;
+}
+
+/** The sessions people started, newest first, each with all subagents below it. Work of a subagent counts as activity of its session. */
+function groupSubagents() {
+	const sessions = flattenSessions().map((session) => ({ ...session, subagents: [] }));
+	const byFolder = new Map(sessions.map((session) => [sessionFolder(session), session]));
+	byFolder.delete(null);
+	const roots = [];
+	for (const session of sessions) {
+		let root = null;
+		for (let folder = sessionFolder(session) || ""; folder.includes("/");) {
+			folder = folder.slice(0, folder.lastIndexOf("/"));
+			root = byFolder.get(folder) || root;
+		}
+		if (!root) {
+			roots.push(session);
+			continue;
+		}
+		session.isSubagent = true;
+		root.subagents.push(session);
+		root.lastMessageAt = Math.max(root.lastMessageAt || 0, session.lastMessageAt || 0);
+	}
+	// A fixed order, so that they stay in place while they work. Finished ones go last.
+	for (const root of roots) root.subagents.sort((a, b) => !a.owner - !b.owner || subagentName(a).localeCompare(subagentName(b), undefined, { numeric: true }));
+	return roots.sort((a, b) => (b.lastMessageAt || 0) - (a.lastMessageAt || 0) || a.sessionGuid.localeCompare(b.sessionGuid));
+}
+
+function subagentName(session) {
+	return session.sessionName || session.sessionFile.split(/[\\/]/).at(-1).replace(/\.jsonl$/i, "");
+}
+
 function buildProjects() {
 	const groups = new Map();
-	for (const session of flattenSessions()) {
+	for (const session of groupSubagents()) {
 		const cwd = session.cwd || "(unknown project)";
 		const key = `${session.hostId}::${cwd}`;
 		let group = groups.get(key);
@@ -1066,7 +1102,7 @@ function renderBrowserList() {
 }
 
 function renderSessionBrowser() {
-	const sessions = flattenSessions();
+	const sessions = groupSubagents();
 	if (sessions.length === 0) {
 		browserListEl.appendChild(renderEmpty("No sessions visible yet. Start pi with the websocket extension, or run the host supervisor to discover inactive local sessions."));
 		return;
@@ -1074,7 +1110,7 @@ function renderSessionBrowser() {
 
 	for (const session of sessions) {
 		const meta = [getProjectLabel(session.cwd), session.hostname].filter(Boolean).join(" • ");
-		browserListEl.appendChild(buildSessionRow(session, meta));
+		browserListEl.append(buildSessionRow(session, meta), ...buildSubagentRows(session));
 	}
 }
 
@@ -1103,7 +1139,7 @@ function renderProjectBrowser() {
 			buildRowLine("row-meta", [project.hostname, project.cwd].filter(Boolean).join(" • ")),
 		);
 		card.appendChild(selectBtn);
-		for (const session of project.sessions) card.appendChild(buildSessionRow(session, session.model || "No model"));
+		for (const session of project.sessions) card.append(buildSessionRow(session, session.model || "No model"), ...buildSubagentRows(session));
 		browserListEl.appendChild(card);
 	}
 }
@@ -1115,12 +1151,33 @@ function renderEmpty(text) {
 	return empty;
 }
 
+/** A line that shows or hides the subagents. The one that is open, and any with a message that did not arrive, always show. */
+function buildSubagentRows({ sessionGuid, subagents }) {
+	if (subagents.length === 0) return [];
+	const open = openSubagentLists.has(sessionGuid);
+	const working = subagents.filter((session) => session.busy).length;
+	const toggle = document.createElement("button");
+	toggle.type = "button";
+	toggle.className = "subagents-toggle";
+	toggle.setAttribute("aria-expanded", String(open));
+	toggle.append(buildRowLine("", `${subagents.length} subagent${subagents.length === 1 ? "" : "s"}`, working ? `${working} working` : "", "busy"));
+	toggle.onclick = () => {
+		if (!openSubagentLists.delete(sessionGuid)) openSubagentLists.add(sessionGuid);
+		renderBrowserList();
+		[...browserListEl.querySelectorAll(".subagents-toggle")].find((el) => el.dataset.session === sessionGuid)?.focus();
+	};
+	toggle.dataset.session = sessionGuid;
+	const shown = subagents.filter((session) => open || session.sessionGuid === currentSessionGuid
+		|| outbox.some((item) => item.sessionGuid === session.sessionGuid && isOutboxProblem(item)));
+	return [toggle, ...shown.map((session) => buildSessionRow(session, session.model || "No model"))];
+}
+
 function buildSessionRow(session, meta) {
 	const row = document.createElement("button");
 	row.type = "button";
-	row.className = `list-item ${session.sessionGuid === currentSessionGuid ? "active" : ""} ${session.owner ? "" : "inactive"}`;
+	row.className = `list-item ${session.sessionGuid === currentSessionGuid ? "active" : ""} ${session.owner ? "" : "inactive"} ${session.isSubagent ? "subagent" : ""}`;
 	if (session.sessionGuid === currentSessionGuid) row.setAttribute("aria-current", "true");
-	const label = getSessionDetailLabel(session) || getProjectLabel(session.cwd) || shortId(session.sessionGuid);
+	const label = (session.isSubagent ? subagentName(session) : getSessionDetailLabel(session)) || getProjectLabel(session.cwd) || shortId(session.sessionGuid);
 	row.title = [label, session.cwd, session.model, formatSessionUsage(session), session.owner].filter(Boolean).join("\n");
 	const state = getSessionStateLabel(session);
 	row.append(
@@ -2410,10 +2467,12 @@ function updateHeader() {
 			: "";
 	} else {
 		const cwd = currentSession.cwd || summary?.cwd || "";
-		const label = currentSession.sessionName || summary?.sessionName || summary?.preview;
+		const parent = groupSubagents().find((session) => session.subagents.some((subagent) => subagent.sessionGuid === currentSessionGuid));
+		const label = currentSession.sessionName || (parent && summary ? subagentName(summary) : summary?.sessionName || summary?.preview);
 		const owner = currentSession.owner || summary?.owner;
 		sessionTitleEl.textContent = clampText(label || getProjectLabel(cwd) || shortId(currentSessionGuid), 120);
 		sessionSubtitleEl.textContent = [
+			parent ? `Subagent of ${clampText(getSessionDetailLabel(parent) || shortId(parent.sessionGuid), 40)}` : "",
 			cwd,
 			summary?.hostname || currentSession.hostname,
 			owner === "interactive" ? "" : owner || "inactive",
@@ -2486,8 +2545,9 @@ function isSessionWorking(summary = null) {
 
 function syncSelectedProjectContext() {
 	if (!selectedProjectContext?.hostId || !selectedProjectContext?.cwd) return;
-	const match = buildProjects().find(
-		(project) => project.hostId === selectedProjectContext.hostId && project.cwd === selectedProjectContext.cwd,
+	// Not from the projects: a subagent can work in a folder of its own.
+	const match = flattenSessions().find(
+		(session) => session.hostId === selectedProjectContext.hostId && (session.cwd || "(unknown project)") === selectedProjectContext.cwd,
 	);
 	if (!match) {
 		selectedProjectContext = null;
@@ -2496,7 +2556,7 @@ function syncSelectedProjectContext() {
 	selectedProjectContext = {
 		hostId: match.hostId,
 		hostname: match.hostname,
-		cwd: match.cwd,
+		cwd: selectedProjectContext.cwd,
 		hostConnected: match.hostConnected,
 	};
 }
